@@ -1,0 +1,27 @@
+# Secrets and credentials
+secrets.json
+config.yaml
+.env
+
+# Environments
+venv/
+.venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Database
+jobs.db
+
+# Personal Documents (CV)
+*.pdf
+*.docx
+
+# OS
+.DS_Store
+Thumbs.db
+
+
+

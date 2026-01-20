@@ -1,0 +1,14 @@
+search_criteria:
+  keywords: "Software Engineer"
+  location: "United States"
+  remote: true
+  job_type: "Full-time"
+  posted_at: "past_24h"
+
+cv_path: "path/to/your/cv.pdf"
+check_time: "10:00"
+
+llm_settings:
+  enabled: true
+  model_name: "llama3" # Or your preferred model like "gpt-oss:20b"
+  threshold: 7
