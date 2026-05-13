@@ -1,22 +1,37 @@
 search_criteria:
   keywords: "data scientist"
-  location: "United States"
-  remote: true
-  job_type: "Full-time"
-  easy_apply: true
-  posted_at: "past_24h"
-  max_jobs: 100
-  strict_location: true
-  free_search_mode: false
+  location: "tel aviv"
+  remote: false
+  job_type: null                # "full-time" | "part-time" | "contract" | null
+  easy_apply: false             # false = search ALL jobs (bot auto-applies to EA, notifies for the rest)
+  posted_at: "past_24h"         # "past_24h" | "past_week" | "past_month"
+  max_jobs: 200
+  strict_location: false        # true = skip jobs whose location doesn't match exactly
+  free_search_mode: false       # true = skip all LinkedIn filters (broadest search)
+  use_recommendations: true     # true = scrape your personalised LinkedIn recommendations feed
 
+# Indeed scraper (optional)
+indeed:
+  enabled: false
+  location: "Tel Aviv-Yafo"
+  max_jobs: 50
+
+# Job title filtering
 role_filters:
   include_title_keywords:
     - "data scientist"
-    - "machine learning engineer"
+    - "machine learning"
     - "ml engineer"
     - "ai engineer"
+    - "deep learning"
+    - "algorithm developer"
+    - "applied scientist"
+    - "research scientist"
     - "data analyst"
     - "analytics engineer"
+    - "nlp engineer"
+    - "computer vision"
+    - "llm engineer"
   exclude_title_keywords:
     - "software engineer"
     - "backend"
@@ -24,19 +39,79 @@ role_filters:
     - "full stack"
     - "devops"
     - "qa"
-    - "security researcher"
-    - "malware"
+    - "security"
     - "embedded"
+    - "intern"
+    - "internship"
+    - "marketing"
+    - "sales"
 
-cv_path: "path/to/your/cv.pdf"
-check_time: "10:00"
+# Location filtering (applied after scraping)
+location_filters:
+  allowed_keywords:
+    - "israel"
+    - "tel aviv"
+    - "haifa"
+  blocked_keywords:
+    - "india"
+    - "united states"
+    - "usa"
+    - "united kingdom"
+    - "uk"
+    - "canada"
 
+cv_path: "your_cv.pdf"         # path to your CV (PDF)
+check_time: "10:00"            # daily run time (HH:MM)
+
+# Personal details used when filling external application forms
+personal_info:
+  first_name: "Jane"
+  last_name: "Doe"
+  email: ""                    # leave blank → uses LINKEDIN_EMAIL from secrets.json
+  phone: ""                    # e.g. "+1-555-123-4567"
+  linkedin_url: "https://www.linkedin.com/in/yourprofile"
+  github_url: "https://github.com/yourusername"
+  website: ""                  # portfolio URL if any
+
+# LLM settings (all optional — set enabled: false to skip AI features entirely)
 llm_settings:
-  enabled: true
-  model_name: "llama3" # Or your preferred model like "gpt-oss:20b"
-  threshold: 7
+  enabled: false               # true = AI fit analysis per job (requires model_name)
+  model_name: "llama3"         # large model: fit analysis + open-ended form questions
+  form_fill_model: "qwen2.5:3b" # small/fast model: yes/no, years, city form fields
+  vision_model: ""             # multimodal model for screenshot-based form reading (optional)
+  threshold: 7                 # minimum fit score (0-10) to notify/apply
 
 auto_apply:
   enabled: false
   easy_apply_only: true
-  max_per_run: 0 # 0 means apply to all eligible Easy Apply jobs
+  max_per_run: 0               # 0 = apply to all eligible jobs each run
+
+# Canned answers for common Easy Apply form questions.
+# Keys are partial matches against the question text (case-insensitive).
+apply_answers:
+  "authorized to work": "Yes"
+  "legally authorized": "Yes"
+  "right to work": "Yes"
+  "currently employed": "Yes"
+  "willing to relocate": "No"
+  "city": "Tel Aviv"
+  "notice period": "30 days"
+  "salary": "0"
+  "require sponsorship": "No"
+  "visa sponsorship": "No"
+  "hybrid": "Yes"
+  "onsite": "Yes"
+  "remote": "Yes"
+  "linkedin profile": "https://www.linkedin.com/in/yourprofile"
+  "github": "https://github.com/yourusername"
+
+# Years of experience per skill — used for "How many years of experience with X?" questions.
+# Keys are partial matches against the question text (case-insensitive).
+skill_years:
+  "python": 5
+  "machine learning": 5
+  "deep learning": 3
+  "sql": 4
+  "aws": 2
+  "docker": 2
+  "git": 5
