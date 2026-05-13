@@ -1,27 +1,18 @@
-# Secrets and credentials
+# Secrets
 secrets.json
-config.yaml
-.env
-
-# Environments
-venv/
-.venv/
-env/
-
-# Python
-__pycache__/
-*.py[cod]
-
-# Database
+bot.log
+*.log
 jobs.db
-
-# Personal Documents (CV)
+jobs.db.backup
+browser_data/
+browser_data_indeed/
 *.pdf
-*.docx
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+.vscode/
 
-# OS
-.DS_Store
-Thumbs.db
-
-
-
+# Personal config (use config.example.yaml as template)
+config.yaml

@@ -1,9 +1,32 @@
 search_criteria:
-  keywords: "Software Engineer"
+  keywords: "data scientist"
   location: "United States"
   remote: true
   job_type: "Full-time"
+  easy_apply: true
   posted_at: "past_24h"
+  max_jobs: 100
+  strict_location: true
+  free_search_mode: false
+
+role_filters:
+  include_title_keywords:
+    - "data scientist"
+    - "machine learning engineer"
+    - "ml engineer"
+    - "ai engineer"
+    - "data analyst"
+    - "analytics engineer"
+  exclude_title_keywords:
+    - "software engineer"
+    - "backend"
+    - "frontend"
+    - "full stack"
+    - "devops"
+    - "qa"
+    - "security researcher"
+    - "malware"
+    - "embedded"
 
 cv_path: "path/to/your/cv.pdf"
 check_time: "10:00"
@@ -12,3 +35,8 @@ llm_settings:
   enabled: true
   model_name: "llama3" # Or your preferred model like "gpt-oss:20b"
   threshold: 7
+
+auto_apply:
+  enabled: false
+  easy_apply_only: true
+  max_per_run: 0 # 0 means apply to all eligible Easy Apply jobs

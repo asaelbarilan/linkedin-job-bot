@@ -4,9 +4,9 @@ This bot searches for LinkedIn jobs daily and notifies you via Telegram.
 
 ## Features
 - **Daily Automated Search**: Runs every day at your preferred time.
-- **AI Job Fit Analysis**: Uses a local LLM (Ollama) to compare your CV against job descriptions.
-- **Gap Analysis**: Tells you exactly what is missing in your CV for each job.
-- **Improvement Tips**: Suggests how to tailor your CV for specific roles.
+- **AI Career Coach**: Distinguishes between Hard Requirements (Degrees, etc.) and Fixable Skills (Libraries like LangChain).
+- **CV Tweak Guide**: Gives you specific instructions on how to modify your CV for each job.
+- **Smart Filtering**: Notifies you for perfect matches (✅) and fixable matches (🛠️).
 - **Recruiter Discovery**: Generates direct links to find HR/recruiters at each company.
 - **Persistent Tracking**: Remembers jobs you've already seen using a local database.
 
