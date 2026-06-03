@@ -297,7 +297,7 @@ async def run_bot():
         apply_results = await scraper.auto_apply_to_jobs(
             jobs_to_auto_apply,
             max_per_run=max_per_run,
-            easy_apply_only=False,  # apply to ALL jobs, not just Easy Apply
+            easy_apply_only=easy_apply_only,
             analyzer=form_analyzer,
             apply_answers=config.get("apply_answers") or {},
             skill_years=config.get("skill_years") or {},

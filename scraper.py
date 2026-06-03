@@ -406,7 +406,7 @@ class LinkedInScraper:
                 # Scroll to load more cards until we hit max_jobs or DOM stops growing
                 prev_dom_count = 0
                 no_growth_rounds = 0
-                while len(jobs) < max_jobs and no_growth_rounds < 4:
+                while len(jobs) < max_jobs and no_growth_rounds < 5:
                     # Collect whatever is currently in the DOM
                     await _collect_cards(page, "rec")
 
@@ -416,18 +416,30 @@ class LinkedInScraper:
 
                     if dom_count == prev_dom_count:
                         no_growth_rounds += 1
-                        print(f"  [Scraper] DOM not growing (round {no_growth_rounds}/4, cards={dom_count}, collected={len(jobs)})")
+                        print(f"  [Scraper] DOM not growing (round {no_growth_rounds}/5, cards={dom_count}, collected={len(jobs)})")
                     else:
                         no_growth_rounds = 0
                         prev_dom_count = dom_count
 
-                    # Scroll the LAST card into view — triggers LinkedIn's intersection observer
+                    # Scroll by simulating mouse wheel from the last card's position.
+                    # scroll_into_view_if_needed() alone is a no-op when the card is already
+                    # visible; mouse.wheel() fires the real scroll event LinkedIn's
+                    # intersection observer listens to.
                     if all_cards:
                         try:
-                            await all_cards[-1].scroll_into_view_if_needed()
+                            last = all_cards[-1]
+                            await last.scroll_into_view_if_needed()
+                            bbox = await last.bounding_box()
+                            if bbox:
+                                cx = bbox["x"] + bbox["width"] / 2
+                                cy = bbox["y"] + bbox["height"] / 2
+                                await page.mouse.move(cx, cy)
+                                await page.mouse.wheel(0, 4000)
+                            else:
+                                await page.mouse.wheel(0, 4000)
                         except Exception:
                             await page.evaluate(SCROLL_JS)
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(3)
 
                 print(f"  [Scraper] Recommendations: collected {len(jobs)} jobs.")
 
@@ -905,6 +917,12 @@ class LinkedInScraper:
                     continue
 
                 try:
+                    # Skip non-Easy-Apply jobs when easy_apply_only is set
+                    if easy_apply_only and not job.get("easy_apply", False):
+                        print(f"  [AutoApply] Not Easy Apply — skipping: {title}")
+                        skipped += 1
+                        continue
+
                     await page.goto(job["link"], wait_until="domcontentloaded")
                     await asyncio.sleep(2)
 
@@ -917,6 +935,12 @@ class LinkedInScraper:
 
                     btn_text = ((await apply_btn.inner_text()) or "").strip().lower()
                     is_easy = "easy apply" in btn_text
+
+                    # Double-check: if easy_apply_only and the actual button isn't Easy Apply, skip
+                    if easy_apply_only and not is_easy:
+                        print(f"  [AutoApply] Button is not Easy Apply — skipping: {title}")
+                        skipped += 1
+                        continue
 
                     await apply_btn.click()
                     await asyncio.sleep(2)
@@ -976,16 +1000,36 @@ class LinkedInScraper:
 
                     else:
                         # Easy Apply — LinkedIn's built-in multi-step form
+                        async def _click_step_btn(labels):
+                            """Re-query and click a step button by label — avoids stale handles."""
+                            btn = await self._find_step_button(page, labels)
+                            if btn:
+                                try:
+                                    await btn.click()
+                                    return True
+                                except Exception:
+                                    # Handle went stale — try once more with a fresh query
+                                    await asyncio.sleep(0.5)
+                                    btn2 = await self._find_step_button(page, labels)
+                                    if btn2:
+                                        await btn2.click()
+                                        return True
+                            return False
+
                         for step in range(1, 12):
                             await self._try_fill_easy_apply_form(page, analyzer, apply_answers, skill_years, personal_info)
                             await asyncio.sleep(1)
 
+                            # Check buttons in priority order — re-query fresh each step
                             submit_btn = await self._find_step_button(page, ["Submit application", "Submit"])
-                            review_btn = await self._find_step_button(page, ["Review your application", "Review"])
-                            next_btn = await self._find_step_button(page, ["Continue to next step", "Next"])
-
                             if submit_btn:
-                                await submit_btn.click()
+                                try:
+                                    await submit_btn.click()
+                                except Exception:
+                                    await asyncio.sleep(0.5)
+                                    s2 = await self._find_step_button(page, ["Submit application", "Submit"])
+                                    if s2:
+                                        await s2.click()
                                 await asyncio.sleep(2)
                                 try:
                                     done_btn = await page.query_selector("button[aria-label='Dismiss']")
@@ -999,15 +1043,15 @@ class LinkedInScraper:
                                 print(f"  [AutoApply] Easy Apply submitted at step {step}.")
                                 break
 
-                            if review_btn:
+                            clicked = await _click_step_btn(["Review your application", "Review"])
+                            if clicked:
                                 print(f"  [AutoApply] Clicking Review (step {step})...")
-                                await review_btn.click()
                                 await asyncio.sleep(2)
                                 continue
 
-                            if next_btn:
+                            clicked = await _click_step_btn(["Continue to next step", "Next"])
+                            if clicked:
                                 print(f"  [AutoApply] Clicking Next (step {step})...")
-                                await next_btn.click()
                                 await asyncio.sleep(2)
                                 continue
 
