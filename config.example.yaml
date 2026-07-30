@@ -63,12 +63,42 @@ location_filters:
 cv_path: "your_cv.pdf"         # path to your CV (PDF)
 check_time: "10:00"            # daily run time (HH:MM)
 
+# Create a job-specific CV by adding verified evidence to a locked baseline.
+# The generated PDF is attached to Telegram and used for that job's application.
+cv_tailoring:
+  enabled: false
+  career_document_path: "your_master_career_document.pdf"
+  base_cv_path: "your_cv.pdf"   # secondary source for education/compact chronology
+  output_dir: "output/cvs"
+  api_key_path: "C:/path/to/openai_api_key.txt"
+  model_name: "gpt-5.6-sol"
+  reasoning_effort: "high"
+  max_pages: 2
+  fixed_typography: false      # true = never shrink fonts to make content fit
+  max_edit_cycles: 10         # targeted gap-editor -> validator cycles
+  job_cache_dir: "output/job_cache" # reuse descriptions; refresh explicitly
+  baseline_cv_json_path: "cv_baseline.json" # locked CV; tailoring only adds evidence
+  canonical_workstreams: {}    # optional: employer -> exact required bullet labels
+  canonical_projects: []       # optional: exact approved selected-project names
+  preserved_workstream_bodies: {} # optional: additional source claims for validation
+  preserved_projects: []       # optional: additional source projects for validation
+  required_publication_title: "" # optional: title that must remain visible
+  minimum_fit_score: 6         # auto-apply only at/above this OpenAI score
+  block_hard_gaps: true        # never auto-apply when a hard gap is identified
+  send_to_telegram: true
+
 # Personal details used when filling external application forms
 personal_info:
   first_name: "Jane"
   last_name: "Doe"
   email: ""                    # leave blank → uses LINKEDIN_EMAIL from secrets.json
   phone: ""                    # e.g. "+1-555-123-4567"
+  city: ""
+  country: ""
+  professional_title: "Senior Data Scientist, Algorithm Developer"
+  languages:
+    Hebrew: "Native"
+    English: "High Proficiency"
   linkedin_url: "https://www.linkedin.com/in/yourprofile"
   github_url: "https://github.com/yourusername"
   website: ""                  # portfolio URL if any
@@ -78,13 +108,42 @@ llm_settings:
   enabled: false               # true = AI fit analysis per job (requires model_name)
   model_name: "llama3"         # large model: fit analysis + open-ended form questions
   form_fill_model: "qwen2.5:3b" # small/fast model: yes/no, years, city form fields
-  vision_model: ""             # multimodal model for screenshot-based form reading (optional)
+  vision_model: "qwen3-vl:8b"  # GUI-grounded screenshot model (optional)
   threshold: 7                 # minimum fit score (0-10) to notify/apply
 
 auto_apply:
   enabled: false
   easy_apply_only: true
   max_per_run: 0               # 0 = apply to all eligible jobs each run
+
+# External company application forms. Start with review mode; it fills each
+# supported form, saves a screenshot, and stops before the final submit click.
+external_apply:
+  enabled: false
+  submit_mode: "review"         # review | automatic
+  supported_providers:
+    - apple
+    - greenhouse
+    - lever
+    - ashby
+    - workday
+    - smartrecruiters
+    - comeet
+    - workable
+    - recruitee
+    - teamtailor
+    - icims
+    - bamboohr
+  allow_generic_forms: true
+  allow_generic_automatic_submit: false
+  allow_model_answers: false       # unknown required answers go to manual review
+  allow_vision_agent: false        # use the configured local vision model
+  account_credentials_path: ""     # local JSON outside this repository
+  allow_account_sign_in: false
+  allow_account_creation: false
+  accept_required_privacy_acknowledgements: false
+  max_steps: 8
+  review_screenshot_dir: "output/application_reviews"
 
 # Canned answers for common Easy Apply form questions.
 # Keys are partial matches against the question text (case-insensitive).

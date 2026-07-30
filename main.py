@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import sys
 import logging
@@ -11,6 +12,7 @@ from scraper_indeed import IndeedScraper
 from database import JobDatabase
 from telegram_bot import TelegramNotifier
 from analyzer import JobAnalyzer
+from cv_generator import TailoredCVError, TailoredCVGenerator
 
 # Log to both console and file
 logging.basicConfig(
@@ -154,6 +156,56 @@ async def run_bot():
             large_model=large_model_name,  # routes open-ended questions to the bigger model
         )
 
+    # Job-specific CV generation is independent of fit-analysis enablement. It
+    # uses the detailed career document as its source of truth and the current
+    # CV only for compact chronology/education wording.
+    cv_tailoring_cfg = config.get("cv_tailoring", {})
+    cv_generator = None
+    if cv_tailoring_cfg.get("enabled", False):
+        try:
+            cv_personal_info = dict(config.get("personal_info") or {})
+            if not cv_personal_info.get("email"):
+                cv_personal_info["email"] = secrets.get("LINKEDIN_EMAIL", "")
+            cv_generator = TailoredCVGenerator(
+                career_document_path=cv_tailoring_cfg["career_document_path"],
+                base_cv_path=cv_tailoring_cfg.get("base_cv_path") or config.get("cv_path"),
+                output_dir=cv_tailoring_cfg.get("output_dir", "output/cvs"),
+                model_name=cv_tailoring_cfg.get("model_name", "gpt-5.6-sol"),
+                api_key_path=cv_tailoring_cfg.get("api_key_path"),
+                reasoning_effort=cv_tailoring_cfg.get("reasoning_effort", "high"),
+                personal_info=cv_personal_info,
+                max_pages=cv_tailoring_cfg.get("max_pages", 1),
+                canonical_workstreams=cv_tailoring_cfg.get(
+                    "canonical_workstreams"
+                ),
+                canonical_projects=cv_tailoring_cfg.get("canonical_projects"),
+                preserved_workstream_bodies=cv_tailoring_cfg.get(
+                    "preserved_workstream_bodies"
+                ),
+                preserved_projects=cv_tailoring_cfg.get("preserved_projects"),
+                required_publication_title=cv_tailoring_cfg.get(
+                    "required_publication_title"
+                ),
+                max_edit_cycles=cv_tailoring_cfg.get("max_edit_cycles", 10),
+                job_cache_dir=cv_tailoring_cfg.get(
+                    "job_cache_dir", "output/job_cache"
+                ),
+                baseline_cv_json_path=cv_tailoring_cfg.get(
+                    "baseline_cv_json_path", "cv_baseline.json"
+                ),
+                fixed_typography=cv_tailoring_cfg.get(
+                    "fixed_typography", False
+                ),
+            )
+            log.info(
+                "[CV] OpenAI tailoring enabled. model=%s reasoning=%s source=%s",
+                cv_generator.model_name,
+                cv_generator.reasoning_effort,
+                cv_generator.career_document_path,
+            )
+        except (KeyError, TailoredCVError) as exc:
+            log.error("[CV] Tailoring disabled for this run: %s", exc)
+
     print(f"[{datetime.now()}] Starting job search...")
 
     search_criteria = config["search_criteria"]
@@ -163,7 +215,8 @@ async def run_bot():
     else:
         print("Search mode: STRUCTURED FILTERS")
 
-    need_descriptions = analyzer is not None  # only fetch if LLM analysis is enabled
+    # A job description is required for both fit analysis and meaningful CV tailoring.
+    need_descriptions = analyzer is not None or cv_generator is not None
 
     # --- LinkedIn ---
     use_recommendations = bool(search_criteria.get("use_recommendations", False))
@@ -242,7 +295,10 @@ async def run_bot():
         is_good_fit = True
         reasoning = "LLM analysis disabled."
 
-        if analyzer:
+        # When OpenAI CV tailoring is enabled, its source-rich GPT-5.6 analysis
+        # becomes the authoritative fit assessment. Keep the older Ollama
+        # analyzer only as a fallback for installations without CV tailoring.
+        if analyzer and not cv_generator:
             if job.get("description") and len(job["description"]) > 100:
                 log.info(f"  > AI analysis for: {title}")
                 is_good_fit, reasoning, missing_hard, fixable, is_fixable, tweak_guide = await analyzer.analyze_fit(title, job["description"])
@@ -264,13 +320,87 @@ async def run_bot():
             should_notify = True
 
         if should_notify:
+            cv_fit_eligible = cv_generator is None
+            if cv_generator:
+                try:
+                    cv_result = await asyncio.to_thread(
+                        cv_generator.generate_for_job, job
+                    )
+                    job["tailored_cv_path"] = str(cv_result.pdf_path)
+                    job["tailored_cv_audit_path"] = str(cv_result.audit_path)
+                    log.info(
+                        "  > Tailored CV created (%s pages): %s",
+                        cv_result.page_count,
+                        cv_result.pdf_path,
+                    )
+                    fit = cv_result.fit_analysis
+                    minimum_score = int(
+                        cv_tailoring_cfg.get("minimum_fit_score", 6)
+                    )
+                    block_hard_gaps = bool(
+                        cv_tailoring_cfg.get("block_hard_gaps", True)
+                    )
+                    cv_fit_eligible = (
+                        fit["fit_score"] >= minimum_score
+                        and (not block_hard_gaps or not fit["hard_gaps"])
+                    )
+                    verdict_labels = {
+                        "strong_match": "Strong Match",
+                        "good_match": "Good Match",
+                        "stretch": "Stretch Match",
+                        "poor_match": "Poor Match",
+                    }
+                    job["analysis"] = {
+                        "fit_score": fit["fit_score"],
+                        "verdict": fit["verdict"],
+                        "status": verdict_labels.get(
+                            fit["verdict"], "Fit Analyzed"
+                        ),
+                        "reasoning": fit["rationale"],
+                        "strengths": fit["matching_strengths"],
+                        "missing_hard": ", ".join(fit["hard_gaps"]),
+                        "fixable": ", ".join(fit["fixable_gaps"]),
+                        "is_fixable": not fit["hard_gaps"],
+                        "tweak_guide": (
+                            "The attached CV emphasizes the strongest matching "
+                            "evidence and source-supported keywords."
+                        ),
+                    }
+                    job["cv_fit_eligible"] = cv_fit_eligible
+                    log.info(
+                        "  > OpenAI fit: %s/10 (%s), auto-apply=%s",
+                        fit["fit_score"],
+                        fit["verdict"],
+                        cv_fit_eligible,
+                    )
+                except TailoredCVError as exc:
+                    # Continue with the configured base CV. A bad model response
+                    # must never block notification or upload unverified claims.
+                    log.error("  > Tailored CV failed; using base CV: %s", exc)
+                    job["cv_fit_eligible"] = False
+
             log.info(f"  > Notifying Telegram + queuing for apply: {title}")
             contacts = await scraper.get_company_contacts(job["company"])
-            analysis_data = job.get("analysis") if analyzer else None
+            analysis_data = job.get("analysis")
             await notifier.send_job_notification(job, contacts, analysis_data)
+            if (
+                job.get("tailored_cv_path")
+                and cv_tailoring_cfg.get("send_to_telegram", True)
+            ):
+                await notifier.send_document(
+                    job["tailored_cv_path"],
+                    caption=(
+                        f"Tailored CV: {job.get('title', 'Unknown')} "
+                        f"@ {job.get('company', 'Unknown')}"
+                    ),
+                )
 
-            if auto_apply_enabled:
+            if auto_apply_enabled and cv_fit_eligible:
                 jobs_to_auto_apply.append(job)
+            elif auto_apply_enabled and cv_generator:
+                log.info(
+                    "  > Auto-apply blocked by OpenAI fit policy: %s", title
+                )
 
             db.add_job(job["id"], title, job["company"], job["link"])
             new_jobs_found += 1
@@ -288,7 +418,13 @@ async def run_bot():
     if auto_apply_enabled and jobs_to_auto_apply:
         max_per_run = int(auto_apply_settings.get("max_per_run", 2))
         easy_apply_only = bool(auto_apply_settings.get("easy_apply_only", True))
+        external_apply_settings = config.get("external_apply") or {}
         log.info(f"[AUTO-APPLY] Starting for {len(jobs_to_auto_apply)} jobs (max_per_run={max_per_run or 'all'})")
+        if easy_apply_only and external_apply_settings.get("enabled", False):
+            log.warning(
+                "[AUTO-APPLY] external_apply is enabled, but easy_apply_only "
+                "prevents external applications."
+            )
         personal_info = config.get("personal_info", {})
         # Use LINKEDIN_EMAIL as email fallback for external forms
         if not personal_info.get("email"):
@@ -303,6 +439,7 @@ async def run_bot():
             skill_years=config.get("skill_years") or {},
             personal_info=personal_info,
             cv_path=config.get("cv_path"),
+            external_apply=external_apply_settings,
         )
         for job_id in apply_results.get("applied_job_ids", []):
             db.mark_applied(job_id)
@@ -334,11 +471,46 @@ async def run_bot():
             manual_lines = ["📋 <b>Manual Apply Required</b>"]
             for job in manual_jobs:
                 src = job.get("source", "?").capitalize()
+                external = job.get("external_apply") or {}
+                apply_link = external.get("apply_url") or job.get("link", "")
+                provider = external.get("provider")
+                reason = external.get("reason")
+                missing = external.get("missing_fields") or []
                 manual_lines.append(
-                    f"- [{src}] {job.get('title','?')} @ {job.get('company','?')}\n"
-                    f"  <a href='{job.get('link','')}'>Apply here</a>"
+                    f"- [{html.escape(str(provider or src))}] "
+                    f"{html.escape(str(job.get('title','?')))} @ "
+                    f"{html.escape(str(job.get('company','?')))}\n"
+                    f"  <a href='{html.escape(str(apply_link), quote=True)}'>"
+                    "Open application</a>"
                 )
+                if reason:
+                    manual_lines.append(
+                        f"  Reason: {html.escape(str(reason))}"
+                    )
+                if missing:
+                    manual_lines.append(
+                        "  Missing: "
+                        + html.escape(", ".join(str(item) for item in missing))
+                    )
             await notifier.send_message("\n".join(manual_lines))
+
+        review_jobs = apply_results.get("review_ready", [])
+        if review_jobs:
+            review_lines = [
+                "👀 <b>External Applications Ready for Review</b>",
+                "The forms were filled but not submitted.",
+            ]
+            for job in review_jobs:
+                external = job.get("external_apply") or {}
+                apply_link = external.get("apply_url") or job.get("link", "")
+                review_lines.append(
+                    f"- [{html.escape(str(external.get('provider', 'external')))}] "
+                    f"{html.escape(str(job.get('title','?')))} @ "
+                    f"{html.escape(str(job.get('company','?')))}\n"
+                    f"  <a href='{html.escape(str(apply_link), quote=True)}'>"
+                    "Open application</a>"
+                )
+            await notifier.send_message("\n".join(review_lines))
 
     print(f"[{datetime.now()}] Search complete. Found {new_jobs_found} new jobs.")
 

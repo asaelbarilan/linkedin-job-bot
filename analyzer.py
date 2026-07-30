@@ -1,5 +1,6 @@
 import sys
 import base64
+import json
 import ollama
 import PyPDF2
 import os
@@ -16,6 +17,119 @@ class JobAnalyzer:
         self.cv_path = cv_path
         self.cv_text = self._read_cv()
         self._form_answer_cache: dict[str, str] = {}  # cache per session
+
+    @staticmethod
+    def _unload_models(*model_names):
+        """Free local model memory before switching between vision and text."""
+        seen = set()
+        for model_name in model_names:
+            normalized = str(model_name or "").strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            try:
+                ollama.chat(
+                    model=normalized,
+                    messages=[],
+                    keep_alive=0,
+                )
+            except Exception:
+                pass
+
+    @staticmethod
+    def _validate_application_plan(plan, interactive_elements):
+        """Reject unsafe or structurally impossible vision-agent actions."""
+        action = str(plan.get("action") or "").strip().lower()
+        if action in {
+            "scroll_down",
+            "scroll_up",
+            "wait",
+            "blocked",
+            "success",
+        }:
+            return True, ""
+
+        element_id = str(plan.get("element_id") or "")
+        candidate = next(
+            (
+                item
+                for item in interactive_elements
+                if str(item.get("id") or "") == element_id
+            ),
+            None,
+        )
+        if candidate is None:
+            return False, "the selected element id does not exist"
+        if candidate.get("disabled"):
+            return False, "the selected element is disabled"
+
+        tag = str(candidate.get("tag") or "").strip().lower()
+        control_type = str(candidate.get("type") or "").strip().lower()
+        label = str(candidate.get("label") or "").strip().lower()
+        screen_state = str(plan.get("screen_state") or "").strip().lower()
+        if screen_state == "blocked" and action not in {"blocked", "wait"}:
+            return False, "a blocked screen cannot perform an interactive action"
+        navigation_markers = (
+            "search",
+            "share",
+            "save job",
+            "language",
+            "similar job",
+            "back to search",
+        )
+        security_markers = (
+            "unlock account",
+            "forgot password",
+            "reset password",
+            "account recovery",
+            "recover account",
+        )
+        if any(marker in label for marker in security_markers):
+            return False, "account recovery actions require manual approval"
+
+        if action == "fill":
+            if screen_state == "job_page":
+                return False, "a job-description page should not be filled"
+            if tag not in {"input", "textarea"}:
+                return False, f"a {tag or 'non-form'} element cannot be filled"
+            if control_type in {
+                "button",
+                "submit",
+                "checkbox",
+                "radio",
+                "file",
+                "password",
+                "hidden",
+            }:
+                return False, f"an input of type {control_type} cannot be filled"
+            if any(marker in label for marker in navigation_markers):
+                return False, "search or navigation controls are not application fields"
+
+        if action == "click" and any(
+            marker in label for marker in navigation_markers
+        ):
+            return False, "search or navigation controls do not advance the application"
+        if action == "click" and screen_state == "job_page":
+            start_markers = (
+                "apply",
+                "submit resume",
+                "start application",
+                "continue application",
+            )
+            has_start_action = any(
+                any(
+                    marker in str(item.get("label") or "").lower()
+                    for marker in start_markers
+                )
+                for item in interactive_elements
+                if not item.get("disabled")
+            )
+            if not any(marker in label for marker in start_markers):
+                if not ("sign in" in label and not has_start_action):
+                    return False, (
+                        "a job-page click must start the application"
+                    )
+        return True, ""
 
     def _read_cv(self):
         if not os.path.exists(self.cv_path):
@@ -106,9 +220,11 @@ Question: {question}
 Candidate CV:
 {self.cv_text[:5000]}
 
-Answer:"""
+        Answer:"""
 
         try:
+            if self.vision_model != model_to_use:
+                self._unload_models(self.vision_model)
             response = ollama.chat(
                 model=model_to_use,
                 messages=[{"role": "user", "content": prompt}],
@@ -133,6 +249,13 @@ Answer:"""
         if not self.vision_model:
             return None
         try:
+            self._unload_models(
+                *(
+                    model
+                    for model in (self.model_name, self.large_model)
+                    if model != self.vision_model
+                )
+            )
             img_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
             prompt = (
                 f"You are helping fill out a job application form.\n"
@@ -147,12 +270,112 @@ Answer:"""
                     "content": prompt,
                     "images": [img_b64],
                 }],
+                options={"temperature": 0.1},
             )
             result = response["message"]["content"].strip()
             print(f"  [Vision] {result[:120]}")
             return result
         except Exception as e:
             print(f"  [Vision] Error: {e}")
+            return None
+
+    async def plan_application_screen(
+        self,
+        screenshot_bytes: bytes,
+        interactive_elements: list[dict],
+    ) -> dict | None:
+        """Choose one safe UI action from a screenshot and tagged DOM elements."""
+        if not self.vision_model:
+            return None
+        try:
+            self._unload_models(
+                *(
+                    model
+                    for model in (self.model_name, self.large_model)
+                    if model != self.vision_model
+                )
+            )
+            img_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
+            candidates = json.dumps(
+                interactive_elements[:100],
+                ensure_ascii=False,
+            )
+            prompt = f"""You are controlling a job-application browser.
+Study the screenshot and the visible interactive-element list below.
+Choose exactly ONE next action that advances the application shown on screen.
+
+Return JSON only:
+{{
+  "screen_state": "job_page|application_form|review|success|blocked",
+  "action": "click|fill|scroll_down|scroll_up|wait|blocked|success",
+  "element_id": "the exact id from the list, or empty",
+  "question": "the field question when action is fill, otherwise empty",
+  "reason": "one short sentence"
+}}
+
+Rules:
+- On a job-description page, click the visible control that starts the
+  application, even if the site calls it Apply, Submit Resume, Continue, or
+  something else.
+- On an application form, choose an empty field or the control that advances
+  to the next step.
+- Do not choose search, navigation, share, save, language, similar-job, or
+  sign-in controls unless sign-in is the only way to continue.
+- Never choose a CAPTCHA, password field, or final application submission.
+- Use only an element_id present in the list. Do not invent coordinates.
+- If the needed control is below the viewport, return scroll_down.
+
+Visible elements:
+{candidates}
+"""
+            response = ollama.chat(
+                model=self.vision_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt,
+                        "images": [img_b64],
+                    }
+                ],
+                format="json",
+                options={"temperature": 0.1},
+            )
+            content = response["message"]["content"].strip()
+            start = content.find("{")
+            end = content.rfind("}") + 1
+            if start < 0 or end <= start:
+                return None
+            plan = json.loads(content[start:end])
+            action = str(plan.get("action", "")).strip().lower()
+            allowed = {
+                "click",
+                "fill",
+                "scroll_down",
+                "scroll_up",
+                "wait",
+                "blocked",
+                "success",
+            }
+            if action not in allowed:
+                return None
+            plan["action"] = action
+            valid, rejection = self._validate_application_plan(
+                plan, interactive_elements
+            )
+            if not valid:
+                print(
+                    "  [Vision Validator] Rejected plan: "
+                    f"{rejection}."
+                )
+                return None
+            print(
+                f"  [Vision Agent:{self.vision_model}] "
+                f"{action} {plan.get('element_id', '')} — "
+                f"{str(plan.get('reason', ''))[:120]}"
+            )
+            return plan
+        except Exception as e:
+            print(f"  [Vision Agent] Error (model={self.vision_model}): {e}")
             return None
 
     async def analyze_fit(self, job_title, job_description):
@@ -216,8 +439,9 @@ Answer:"""
                     result.get("cv_tweak_guide", "N/A")
                 )
             
-            return False, "Parse error", "", "", False, ""
+            # Use the "LLM failed" sentinel so main.py retries on the next run
+            # instead of permanently marking the job as seen.
+            return False, "LLM failed: could not parse response", "", "", False, ""
         except Exception as e:
             print(f"LLM Error: {e}")
-            return False, f"Error: {str(e)}", "", "", False, ""
-
+            return False, f"LLM failed: {str(e)}", "", "", False, ""

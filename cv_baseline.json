@@ -1,0 +1,121 @@
+{
+  "headline": "Senior Data Scientist | Production ML and Algorithm Development",
+  "professional_summary": "Senior Data Scientist and Algorithm Developer with 7+ years of end-to-end ownership of production ML systems. Turns ambiguous problems into deployed, monitored models across real-time audio, sensor, EEG and energy data.",
+  "skills": [
+    "Python",
+    "scikit-learn",
+    "XGBoost",
+    "Random Forest",
+    "SVM",
+    "Logistic Regression",
+    "DBSCAN",
+    "Feature Engineering",
+    "Model Selection and Evaluation",
+    "Time-Series Modeling",
+    "Sensor Signal Processing",
+    "Statistical Hypothesis Testing",
+    "Cross-Validation",
+    "Threshold Tuning",
+    "A/B Testing",
+    "Kubernetes",
+    "Docker",
+    "AWS and GCP"
+  ],
+  "experience": [
+    {
+      "company": "Freelance / Ivrit.ai-related work",
+      "title": "Data Scientist",
+      "dates": "Feb-Apr 2026",
+      "location": "",
+      "bullets": [
+        "Hebrew F5-TTS: Fine-tuned Hebrew TTS with semantic embeddings and owned audio/text preprocessing for approximately 40 hours of speech."
+      ]
+    },
+    {
+      "company": "Wonderful",
+      "title": "Data Scientist",
+      "dates": "Jul 2025-Jan 2026",
+      "location": "",
+      "bullets": [
+        "Real-Time Hebrew Gender Classification: Led end-to-end development of a streaming-audio classifier; benchmarked classical and deep models, improved F1 from 80% to 95%, and deployed on Kubernetes.",
+        "Multimodal End-of-Turn Prediction: Owned data, evaluation and model selection for real-time multimodal prediction; improved recall from 60% to 84% and A/B-tested approximately 20% of production traffic.",
+        "Scalable RAG: Scaled retrieval from 20-50 to approximately 6,000 frequently updated documents using golden-set evaluation and hybrid/hierarchical retrieval.",
+        "Production ML Deployment: Translated ambiguous product needs into ML objectives; owned dataset creation, evaluation, deployment and monitoring across AWS/GCP, Kubernetes and Docker."
+      ]
+    },
+    {
+      "company": "Rural Senses",
+      "title": "Freelance Data Scientist",
+      "dates": "Apr-May 2025",
+      "location": "",
+      "bullets": [
+        "Multi-Agent Knowledge Summarization: Built a multi-agent LLM system for customer-knowledge summarization."
+      ]
+    },
+    {
+      "company": "Gracefall",
+      "title": "Freelance Data Scientist",
+      "dates": "Jul-Sep 2024",
+      "location": "",
+      "bullets": [
+        "Real-Time EEG Fall Detection: Led end-to-end EEG time-series classification from preprocessing and feature engineering through Random Forest validation and real-time integration; improved F1 from 88% to 97%."
+      ]
+    },
+    {
+      "company": "Shekel Brainweigh",
+      "title": "Data Scientist / Algorithm Developer",
+      "dates": "2022-2024",
+      "location": "",
+      "bullets": [
+        "Recognition Error Detection: Owned an imbalanced production classifier end to end; converted failure analysis into temporal and shelf-context features, benchmarked Random Forest, XGBoost and SVM, and achieved approximately 90% accuracy.",
+        "Automatic Product Weight Learning: Led DBSCAN-based learning through production Go deployment; corrected approximately 30% inaccurate weights and brought the database close to 100% correct.",
+        "Product Recognition Algorithm: Improved real-time production recognition algorithms in Go using weight, shelf context and customer tracking.",
+        "Weight Detection Algorithm: Built Go event-detection algorithms for noisy shelf-sensor time-series using gradient and stabilization analysis."
+      ]
+    },
+    {
+      "company": "Mprest",
+      "title": "Algorithm Developer / Data Scientist",
+      "dates": "2018-2022",
+      "location": "",
+      "bullets": [
+        "Electrical Power Forecasting: Developed and benchmarked CNN-LSTM, SVM and ARIMA models against a linear-regression baseline for electrical-network time-series.",
+        "Peak-Shaving Optimization: Designed a greedy smart-grid algorithm that allocated battery and renewable energy to flatten power-demand peaks under operational constraints.",
+        "Survival-Analysis Alerts: Developed a survival-analysis alerting algorithm for failures in undersea electrical cables.",
+        "Graph & Network Algorithms: Maintained and improved Python algorithms for green-energy power allocation and electrical-network graph reasoning."
+      ]
+    }
+  ],
+  "projects": [
+    {
+      "name": "Autonomous Drone Mission Planning",
+      "description": "Built an autonomous drone system for natural-language missions using LLMs, computer vision, behavior trees and real-time perception."
+    },
+    {
+      "name": "Multi-Agent System for App Creation",
+      "description": "Developing LLM-agent workflows for collaborative web-application creation."
+    },
+    {
+      "name": "Climate Change Forecasting",
+      "description": "Benchmarked machine-learning and deep-learning approaches against physical models for long-horizon climate prediction."
+    }
+  ],
+  "education": [
+    {
+      "credential": "B.Sc. in Physics",
+      "institution": "The Hebrew University of Jerusalem",
+      "year": "2017"
+    },
+    {
+      "credential": "Data Science Course",
+      "institution": "Yandex",
+      "year": "2020"
+    },
+    {
+      "credential": "B.Mus. in Music Composition",
+      "institution": "Music Academy",
+      "year": "2016"
+    }
+  ],
+  "publication": "Co-author, \"Tighten the Lasso: A Convex Hull Volume-based Anomaly Detection Method,\" with Prof. Teddy Lazebnik and Dr. Uri Itai."
+}

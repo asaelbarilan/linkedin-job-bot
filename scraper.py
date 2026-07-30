@@ -1,7 +1,17 @@
 import asyncio
 import os
+import re
 from playwright.async_api import async_playwright
 import urllib.parse
+
+from account_credentials import AccountCredentialStore, password_policy_gaps
+from external_apply import (
+    DEFAULT_SUPPORTED_PROVIDERS,
+    ExternalApplyOutcome,
+    detect_ats_provider,
+    normalize_submit_mode,
+    review_screenshot_path,
+)
 
 # Persistent browser profile directory — saves cookies between runs so login is only needed once.
 BROWSER_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "browser_data")
@@ -10,6 +20,27 @@ class LinkedInScraper:
     def __init__(self, email, password):
         self.email = email
         self.password = password
+
+    @staticmethod
+    def _safe_browser_error(error):
+        """Redact password values from browser diagnostics and cap their size."""
+        text = str(error or "")
+        text = re.sub(
+            r'(<input\b[^>]*\btype=["\']password["\'][^>]*\bvalue=["\'])'
+            r'[^"\']*(["\'])',
+            r"\1[REDACTED]\2",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(
+            r'(\bpassword\b\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,;]+)',
+            r"\1[REDACTED]",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if len(text) > 1200:
+            text = text[:1200] + "…"
+        return text
 
     async def _launch_context(self, p):
         """Launch a persistent browser context that saves cookies between runs."""
@@ -516,6 +547,165 @@ class LinkedInScraper:
             await context.close()
             return jobs
 
+    async def fetch_job_details(self, job_url):
+        """Fetch one LinkedIn posting for the manual URL evaluation workflow."""
+        match = re.search(r"/jobs/view/(\d+)", job_url or "")
+        if not match:
+            raise ValueError("Expected a LinkedIn URL containing /jobs/view/<job-id>")
+        job_id = match.group(1)
+
+        async with async_playwright() as p:
+            context = await self._launch_context(p)
+            page = await context.new_page()
+            try:
+                if self.email and self.password:
+                    logged_in = await self.login(page)
+                    if not logged_in:
+                        raise RuntimeError(
+                            "LinkedIn login was not confirmed. Complete login in "
+                            "the browser window and run the command again."
+                        )
+
+                await page.goto(
+                    job_url, wait_until="domcontentloaded", timeout=30000
+                )
+                await asyncio.sleep(2)
+
+                async def first_text(selectors):
+                    for selector in selectors:
+                        try:
+                            element = await page.query_selector(selector)
+                            if element:
+                                value = " ".join((await element.inner_text()).split())
+                                if value:
+                                    return value
+                        except Exception:
+                            pass
+                    return ""
+
+                title = await first_text(
+                    [
+                        ".job-details-jobs-unified-top-card__job-title h1",
+                        ".job-details-jobs-unified-top-card__job-title",
+                        ".top-card-layout__title",
+                        "h1",
+                    ]
+                )
+                company = await first_text(
+                    [
+                        ".job-details-jobs-unified-top-card__company-name a",
+                        ".job-details-jobs-unified-top-card__company-name",
+                        ".topcard__org-name-link",
+                        ".topcard__flavor",
+                    ]
+                )
+                location = await first_text(
+                    [
+                        ".job-details-jobs-unified-top-card__tertiary-description-container span",
+                        ".job-details-jobs-unified-top-card__primary-description-container",
+                        ".topcard__flavor--bullet",
+                    ]
+                )
+
+                async def meta_content(selector):
+                    try:
+                        element = await page.query_selector(selector)
+                        return (
+                            (await element.get_attribute("content") or "").strip()
+                            if element
+                            else ""
+                        )
+                    except Exception:
+                        return ""
+
+                og_title = await meta_content("meta[property='og:title']")
+                og_description = await meta_content(
+                    "meta[property='og:description']"
+                )
+                document_title = await page.title()
+                if not title and og_title:
+                    # LinkedIn commonly formats this as "Role | Company | LinkedIn".
+                    title = og_title.split("|", 1)[0].strip()
+                if not company and og_title:
+                    title_parts = [part.strip() for part in og_title.split("|")]
+                    if len(title_parts) >= 2:
+                        company = title_parts[1]
+                if not title and document_title:
+                    title = document_title.split("|", 1)[0].strip()
+                if not company and document_title:
+                    title_parts = [
+                        part.strip() for part in document_title.split("|")
+                    ]
+                    if len(title_parts) >= 2:
+                        company = title_parts[1]
+
+                description = ""
+                description_selectors = [
+                    ".jobs-description__content",
+                    ".show-more-less-html__markup",
+                    ".jobs-box__html-content",
+                    "#job-details",
+                    ".jobs-description-content__text",
+                    ".description__text",
+                ]
+                for _attempt in range(3):
+                    for selector in description_selectors:
+                        try:
+                            element = await page.query_selector(selector)
+                            if element:
+                                candidate = (await element.inner_text()).strip()
+                                if len(candidate) > 100:
+                                    description = candidate
+                                    break
+                        except Exception:
+                            pass
+                    if description:
+                        break
+                    await page.mouse.wheel(0, 650)
+                    await asyncio.sleep(2)
+
+                if not description:
+                    body = await page.inner_text("body")
+                    if len(body) > 300:
+                        description = body
+                if len(description) < 100 and len(og_description) > 100:
+                    description = og_description
+                if not title or not company or len(description) < 100:
+                    print(
+                        "  [Scraper] Direct job extraction diagnostics: "
+                        f"url={page.url} page_title={document_title!r} "
+                        f"title={title!r} company={company!r} "
+                        f"location={location!r} description_chars={len(description)} "
+                        f"og_title={og_title!r} og_description_chars={len(og_description)}"
+                    )
+                    raise RuntimeError(
+                        "Could not extract the complete LinkedIn posting. "
+                        "LinkedIn may be showing a login, checkpoint, or expired job page."
+                    )
+
+                easy_apply = False
+                try:
+                    for button in await page.query_selector_all("button"):
+                        label = " ".join((await button.inner_text()).split()).lower()
+                        if "easy apply" in label:
+                            easy_apply = True
+                            break
+                except Exception:
+                    pass
+
+                return {
+                    "id": job_id,
+                    "title": title,
+                    "company": company,
+                    "location": location,
+                    "description": description,
+                    "link": job_url,
+                    "source": "linkedin",
+                    "easy_apply": easy_apply,
+                }
+            finally:
+                await context.close()
+
     async def _dismiss_apply_modal(self, page):
         try:
             dismiss = await page.query_selector("button[aria-label='Dismiss']")
@@ -542,29 +732,61 @@ class LinkedInScraper:
 
     async def _find_apply_button(self, page):
         selectors = [
-            ".jobs-s-apply button",                   # primary: jobs detail panel apply container
+            ".job-details-jobs-unified-top-card__container .jobs-s-apply button",
+            ".job-details-jobs-unified-top-card__container button.jobs-apply-button",
+            ".jobs-unified-top-card .jobs-s-apply button",
+            ".jobs-unified-top-card button.jobs-apply-button",
+            ".jobs-s-apply button",
             "div.jobs-s-apply button",
             "button.jobs-apply-button",
-            "button:has-text('Easy Apply')",
-            "button:has-text('Apply')",
-            "a:has-text('Easy Apply')",
-            "a:has-text('Apply')",
+            "main .top-card-layout__cta",
+            "main button[data-tracking-control-name*='apply']",
+            "main a[data-tracking-control-name*='apply']",
         ]
-        # Wait up to 8 s for the apply button to appear before starting to scroll
+        # Apply belongs to the active job's top card. Never scroll through the
+        # recommendations carousel looking for it.
         try:
             await page.wait_for_selector(
-                ".jobs-s-apply button, button.jobs-apply-button",
-                timeout=8000,
+                (
+                    ".jobs-s-apply button, button.jobs-apply-button, "
+                    "main .top-card-layout__cta, "
+                    "main [data-tracking-control-name*='apply']"
+                ),
+                timeout=10000,
             )
         except Exception:
-            pass  # not found yet — try scrolling below
+            pass
 
-        for _ in range(10):
-            btn = await self._first_visible_handle(page, selectors)
-            if btn:
+        btn = await self._first_visible_handle(page, selectors)
+        if btn:
+            text = " ".join(((await btn.inner_text()) or "").split()).lower()
+            aria = (
+                await btn.get_attribute("aria-label") or ""
+            ).strip().lower()
+            if "apply" in text or "apply" in aria:
                 return btn
-            await page.mouse.wheel(0, 600)
-            await asyncio.sleep(0.8)
+
+        for container_selector in (
+            ".job-details-jobs-unified-top-card__container",
+            ".jobs-unified-top-card",
+            "main",
+        ):
+            try:
+                container = await page.query_selector(container_selector)
+                if not container:
+                    continue
+                for candidate in await container.query_selector_all(
+                    "button, a[role='button'], a"
+                ):
+                    if not await candidate.is_visible():
+                        continue
+                    text = " ".join(
+                        ((await candidate.inner_text()) or "").split()
+                    ).lower()
+                    if text in {"apply", "easy apply"}:
+                        return candidate
+            except Exception:
+                pass
         return None
 
     async def _find_step_button(self, page, labels):
@@ -717,6 +939,53 @@ class LinkedInScraper:
         except Exception as e:
             print(f"  [AutoApply] Form fill warning: {e}")
 
+    async def _try_upload_resume(self, page, cv_path, log_prefix="AutoApply"):
+        """Upload the selected CV to a visible or hidden resume file input."""
+        if not cv_path:
+            return False
+        resolved_path = os.path.abspath(cv_path)
+        if not os.path.isfile(resolved_path):
+            print(f"  [{log_prefix}] CV not found: {resolved_path}")
+            return False
+
+        try:
+            inputs = await page.query_selector_all("input[type='file']")
+            for file_inp in inputs:
+                try:
+                    accept = (await file_inp.get_attribute("accept") or "").lower()
+                    name = (await file_inp.get_attribute("name") or "").lower()
+                    input_id = (await file_inp.get_attribute("id") or "").lower()
+                    aria = (await file_inp.get_attribute("aria-label") or "").lower()
+                    marker = " ".join([accept, name, input_id, aria])
+                    is_document_input = any(
+                        term in marker
+                        for term in (
+                            "resume", "curriculum", "cv", ".pdf", "application/pdf",
+                            ".doc", "msword", "officedocument",
+                        )
+                    )
+                    # Some ATS pages expose a single unlabeled input for the resume.
+                    if not is_document_input and (len(inputs) != 1 or accept):
+                        continue
+                    if accept and not any(
+                        term in accept
+                        for term in ("pdf", "doc", "msword", "officedocument", "*")
+                    ):
+                        continue
+
+                    current = (await file_inp.input_value() or "").strip()
+                    if current and os.path.basename(current).lower() == os.path.basename(resolved_path).lower():
+                        return True
+                    await file_inp.set_input_files(resolved_path)
+                    print(f"  [{log_prefix}] Uploaded CV: {resolved_path}")
+                    await asyncio.sleep(1)
+                    return True
+                except Exception as e:
+                    print(f"  [{log_prefix}] CV upload error: {e}")
+        except Exception as e:
+            print(f"  [{log_prefix}] Could not inspect file inputs: {e}")
+        return False
+
     async def _try_fill_external_form(self, page, personal_info, apply_answers, skill_years, cv_path=None, analyzer=None):
         """Fill a generic external ATS form (Greenhouse, Lever, Workday, etc.)."""
         pi = personal_info or {}
@@ -841,20 +1110,7 @@ class LinkedInScraper:
                     pass
 
             # --- Resume file upload ---
-            if cv_path and os.path.exists(cv_path):
-                for file_inp in await page.query_selector_all("input[type='file']"):
-                    try:
-                        if not await file_inp.is_visible():
-                            continue
-                        accept = (await file_inp.get_attribute("accept") or "").lower()
-                        if accept and "pdf" not in accept and "doc" not in accept and "*" not in accept:
-                            continue
-                        await file_inp.set_input_files(cv_path)
-                        print(f"  [ExtApply] Uploaded CV: {cv_path}")
-                        await asyncio.sleep(1)
-                        break
-                    except Exception as e:
-                        print(f"  [ExtApply] CV upload error: {e}")
+            await self._try_upload_resume(page, cv_path, "ExtApply")
 
             # --- Vision fallback: screenshot → gemma4 decides what to fill/click ---
             if analyzer and getattr(analyzer, "vision_model", None):
@@ -876,11 +1132,1455 @@ class LinkedInScraper:
         except Exception as e:
             print(f"  [ExtApply] Form fill warning: {e}")
 
-    async def auto_apply_to_jobs(self, jobs, max_per_run=2, easy_apply_only=False, analyzer=None, apply_answers=None, skill_years=None, personal_info=None, cv_path=None):
+    async def _external_field_question(self, control):
+        """Get the human-visible question/label for an ATS form control."""
+        try:
+            value = await control.evaluate(
+                """
+                el => {
+                  const clean = value => (value || '').replace(/\\s+/g, ' ').trim();
+                  const direct = [
+                    el.getAttribute('aria-label'),
+                    el.getAttribute('placeholder'),
+                  ].map(clean).find(Boolean);
+                  if (direct) return direct;
+
+                  if (el.labels && el.labels.length) {
+                    const labelled = clean(
+                      Array.from(el.labels).map(label => label.innerText).join(' ')
+                    );
+                    if (labelled) return labelled;
+                  }
+
+                  const wrapper = el.closest(
+                    'fieldset, .field, .form-field, .application-question, ' +
+                    '[data-testid*="field"], [class*="question"]'
+                  );
+                  if (wrapper) {
+                    const label = wrapper.querySelector(
+                      'legend, label, [class*="label"]'
+                    );
+                    if (label && clean(label.innerText)) return clean(label.innerText);
+                  }
+
+                  return clean(el.getAttribute('name') || el.getAttribute('id'));
+                }
+                """
+            )
+            return (value or "").strip()
+        except Exception:
+            return ""
+
+    async def _external_answer(
+        self,
+        question,
+        personal_info,
+        apply_answers,
+        skill_years,
+        analyzer,
+    ):
+        """Answer only from configured facts, then the optional form model."""
+        found = self._lookup_answer(
+            question, apply_answers or {}, skill_years or {}
+        )
+        if found:
+            return found
+
+        pi = personal_info or {}
+        q = (question or "").lower()
+        mappings = (
+            (("first name", "firstname", "given name"), "first_name"),
+            (("last name", "lastname", "surname", "family name"), "last_name"),
+            (("email",), "email"),
+            (("phone", "mobile", "cell"), "phone"),
+            (("linkedin",), "linkedin_url"),
+            (("github",), "github_url"),
+            (("website", "portfolio", "personal url"), "website"),
+            (("city", "current location"), "city"),
+            (("country", "country of residence"), "country"),
+            (("professional title", "current title"), "professional_title"),
+        )
+        if any(key in q for key in ("full name", "legal name", "your name")):
+            return f"{pi.get('first_name', '')} {pi.get('last_name', '')}".strip()
+        for markers, key in mappings:
+            if any(marker in q for marker in markers):
+                return str(pi.get(key, "") or "")
+        if analyzer:
+            return await analyzer.answer_form_question(question)
+        return None
+
+    async def _external_form_root(self, page):
+        """Find a real application form, excluding header/search forms."""
+        control_selector = (
+            "input:not([type='hidden']):not([type='submit']):not([type='button'])"
+            ":not([type='search']), textarea, select"
+        )
+        contexts = [page]
+        try:
+            contexts.extend(
+                frame for frame in page.frames if frame != page.main_frame
+            )
+        except Exception:
+            pass
+        for context in contexts:
+            try:
+                roots = await context.query_selector_all(
+                    "form, [role='form']"
+                )
+            except Exception:
+                continue
+            for root in roots:
+                try:
+                    controls = await root.query_selector_all(control_selector)
+                    visible_controls = 0
+                    has_application_signal = False
+                    for control in controls:
+                        control_type = (
+                            await control.get_attribute("type") or ""
+                        ).lower()
+                        if control_type == "file":
+                            has_application_signal = True
+                        if (
+                            await control.get_attribute("required") is not None
+                            or (
+                                await control.get_attribute("aria-required")
+                                or ""
+                            ).lower()
+                            == "true"
+                        ):
+                            has_application_signal = True
+                        if control_type == "file" or await control.is_visible():
+                            visible_controls += 1
+
+                    marker = " ".join(
+                        [
+                            await root.get_attribute("id") or "",
+                            await root.get_attribute("class") or "",
+                            await root.get_attribute("action") or "",
+                            await root.get_attribute("aria-label") or "",
+                        ]
+                    ).lower()
+                    if any(
+                        word in marker
+                        for word in (
+                            "apply",
+                            "application",
+                            "candidate",
+                            "career",
+                            "job",
+                        )
+                    ):
+                        has_application_signal = True
+
+                    if visible_controls >= 2 or (
+                        visible_controls >= 1 and has_application_signal
+                    ):
+                        return root
+                except Exception:
+                    pass
+        return None
+
+    async def _fill_external_step(
+        self,
+        page,
+        personal_info,
+        apply_answers,
+        skill_years,
+        cv_path,
+        analyzer,
+    ):
+        """Fill the controls visible on one ATS step."""
+        report = {"controls_seen": 0, "filled": 0, "resume_uploaded": False}
+        root = await self._external_form_root(page)
+        if root is None:
+            return report
+        selector = (
+            "input[type='text'], input[type='email'], input[type='tel'], "
+            "input[type='number'], input[type='url'], textarea"
+        )
+        for control in await root.query_selector_all(selector):
+            try:
+                if not await control.is_visible():
+                    continue
+                report["controls_seen"] += 1
+                if (await control.input_value() or "").strip():
+                    continue
+                question = await self._external_field_question(control)
+                answer = await self._external_answer(
+                    question,
+                    personal_info,
+                    apply_answers,
+                    skill_years,
+                    analyzer,
+                )
+                if answer not in (None, ""):
+                    await control.fill(str(answer))
+                    report["filled"] += 1
+                    print(
+                        f"  [ExtApply] Filled '{question[:50]}' -> "
+                        f"'{str(answer)[:30]}'"
+                    )
+            except Exception:
+                pass
+
+        for fieldset in await root.query_selector_all("fieldset"):
+            try:
+                radios = await fieldset.query_selector_all("input[type='radio']")
+                if not radios:
+                    continue
+                report["controls_seen"] += 1
+                legend = await fieldset.query_selector("legend")
+                question = (
+                    (await legend.inner_text()).strip()
+                    if legend
+                    else await self._external_field_question(radios[0])
+                )
+                answer = await self._external_answer(
+                    question,
+                    personal_info,
+                    apply_answers,
+                    skill_years,
+                    analyzer,
+                )
+                if not answer:
+                    continue
+                normalized_answer = str(answer).strip().lower()
+                for radio in radios:
+                    label_text = await self._external_field_question(radio)
+                    if normalized_answer in label_text.lower():
+                        if not await radio.is_checked():
+                            await radio.click()
+                            report["filled"] += 1
+                        break
+            except Exception:
+                pass
+
+        for select in await root.query_selector_all("select"):
+            try:
+                if not await select.is_visible():
+                    continue
+                report["controls_seen"] += 1
+                if (await select.input_value() or "").strip():
+                    continue
+                question = await self._external_field_question(select)
+                answer = await self._external_answer(
+                    question,
+                    personal_info,
+                    apply_answers,
+                    skill_years,
+                    analyzer,
+                )
+                if not answer:
+                    continue
+                try:
+                    await select.select_option(label=str(answer))
+                except Exception:
+                    await select.select_option(value=str(answer))
+                report["filled"] += 1
+            except Exception:
+                pass
+
+        for checkbox in await root.query_selector_all("input[type='checkbox']"):
+            try:
+                if not await checkbox.is_visible() or await checkbox.is_checked():
+                    continue
+                report["controls_seen"] += 1
+                question = await self._external_field_question(checkbox)
+                answer = await self._external_answer(
+                    question,
+                    personal_info,
+                    apply_answers,
+                    skill_years,
+                    analyzer,
+                )
+                if str(answer or "").strip().lower() in {
+                    "yes",
+                    "true",
+                    "agree",
+                    "accepted",
+                    "accept",
+                }:
+                    await checkbox.check()
+                    report["filled"] += 1
+            except Exception:
+                pass
+
+        file_inputs = await root.query_selector_all("input[type='file']")
+        report["controls_seen"] += len(file_inputs)
+        report["resume_uploaded"] = await self._try_upload_resume(
+            root, cv_path, "ExtApply"
+        )
+        return report
+
+    async def _active_account_root(self, page):
+        """Scope credential entry to the active modal instead of covered forms."""
+        selectors = (
+            "[role='dialog'][aria-modal='true']",
+            "[aria-modal='true']",
+            "[role='dialog']",
+        )
+        for selector in selectors:
+            try:
+                candidates = await page.query_selector_all(selector)
+                for candidate in reversed(candidates):
+                    if await candidate.is_visible():
+                        return candidate
+            except Exception:
+                pass
+
+        # Apple Account authentication is commonly rendered inside an iframe.
+        # Frames expose the same query API needed by the credential handler.
+        try:
+            for frame in reversed(page.frames):
+                if frame == page.main_frame:
+                    continue
+                controls = await frame.query_selector_all(
+                    (
+                        "input[type='email'], input[type='password'], "
+                        "input[autocomplete='username'], input[type='text']"
+                    )
+                )
+                for control in controls:
+                    if await control.is_visible():
+                        return frame
+        except Exception:
+            pass
+        return page
+
+    @staticmethod
+    def _is_account_creation_screen(current_url, body_text):
+        """Distinguish Workday sign-in pages from account-creation modals."""
+        login_route = bool(
+            re.search(r"/login(?:[/?#]|$)", (current_url or "").lower())
+        )
+        lowered_body = (body_text or "").lower()
+        return not login_route and (
+            "create account" in lowered_body
+            or "verify new password" in lowered_body
+        )
+
+    async def _handle_account_screen(
+        self,
+        page,
+        provider,
+        credential_store,
+        settings,
+    ):
+        """Fill an ATS sign-in/account screen without exposing credentials."""
+        current_url = page.url or ""
+        try:
+            body_text = ((await page.inner_text("body")) or "").lower()
+        except Exception:
+            body_text = ""
+
+        account_root = await self._active_account_root(page)
+        if account_root is not page:
+            try:
+                if getattr(account_root, "url", None) is not None:
+                    root_text = await account_root.inner_text("body")
+                else:
+                    root_text = await account_root.inner_text()
+                body_text = f"{body_text}\n{root_text}".lower()
+            except Exception:
+                pass
+
+        if any(
+            marker in body_text
+            for marker in (
+                "verify your account before you sign in",
+                "account may need verification",
+                "resend account verification",
+            )
+        ):
+            return {
+                "status": "blocked",
+                "reason": (
+                    "Workday created the account but requires email "
+                    "verification before sign-in. Verify the account from "
+                    "the email Workday sent, then rerun the application."
+                ),
+            }
+        if (
+            "apple account has been locked" in body_text
+            or "unlock your account before signing in" in body_text
+        ):
+            return {
+                "status": "blocked",
+                "reason": (
+                    "Apple reports that the configured Apple Account is "
+                    "locked for security reasons. Unlock it manually, then "
+                    "rerun the application."
+                ),
+            }
+
+        password_inputs = []
+        for control in await account_root.query_selector_all(
+            "input[type='password']"
+        ):
+            try:
+                if await control.is_visible():
+                    password_inputs.append(control)
+            except Exception:
+                pass
+
+        workday_login_route = (
+            provider == "workday"
+            and bool(re.search(r"/login(?:[/?#]|$)", current_url.lower()))
+        )
+        if workday_login_route and not password_inputs:
+            try:
+                await page.wait_for_selector(
+                    "input[type='password']",
+                    state="visible",
+                    timeout=8000,
+                )
+            except Exception:
+                pass
+            account_root = await self._active_account_root(page)
+            for control in await account_root.query_selector_all(
+                "input[type='password']"
+            ):
+                try:
+                    if await control.is_visible():
+                        password_inputs.append(control)
+                except Exception:
+                    pass
+
+        apple_auth = "idmsa.apple.com" in current_url.lower()
+        account_words = any(
+            marker in body_text
+            for marker in (
+                "create account",
+                "sign in",
+                "log in",
+                "verify new password",
+            )
+        )
+        account_route = (
+            "/apply/" in current_url.lower() and account_words
+        ) or workday_login_route
+        if not password_inputs and not apple_auth and not account_route:
+            return {"status": "unavailable"}
+
+        if credential_store is None:
+            return {
+                "status": "blocked",
+                "reason": (
+                    f"{provider.capitalize()} requires an applicant account, "
+                    "but no runtime credential store is available."
+                ),
+            }
+        credential = credential_store.get(provider, current_url)
+        if credential is None:
+            return {
+                "status": "blocked",
+                "reason": (
+                    f"No local credentials are configured for {provider} "
+                    "or this ATS tenant."
+                ),
+            }
+
+        create_screen = self._is_account_creation_screen(
+            current_url, body_text
+        )
+        if create_screen and not settings.get("allow_account_creation", False):
+            return {
+                "status": "blocked",
+                "reason": (
+                    "This ATS requires creating an account, and automatic "
+                    "account creation is disabled."
+                ),
+            }
+        if (
+            not create_screen
+            and not settings.get("allow_account_sign_in", False)
+        ):
+            return {
+                "status": "blocked",
+                "reason": (
+                    "This ATS requires account sign-in, and automatic sign-in "
+                    "is disabled."
+                ),
+            }
+        if create_screen and provider == "workday":
+            policy_gaps = password_policy_gaps(credential.password)
+            if policy_gaps:
+                return {
+                    "status": "blocked",
+                    "reason": (
+                        "The configured Workday password is missing: "
+                        + ", ".join(policy_gaps)
+                        + ". The password value was not logged."
+                    ),
+                }
+
+        email_filled = False
+        email_selectors = (
+            "input[type='email']",
+            "input[autocomplete='username']",
+            "input[name*='email' i]",
+            "input[id*='email' i]",
+            "input[type='text']",
+        )
+        for selector in email_selectors:
+            for control in await account_root.query_selector_all(selector):
+                try:
+                    if not await control.is_visible():
+                        continue
+                    question = (
+                        await self._external_field_question(control)
+                    ).lower()
+                    marker = " ".join(
+                        [
+                            question,
+                            await control.get_attribute("name") or "",
+                            await control.get_attribute("id") or "",
+                            await control.get_attribute("autocomplete") or "",
+                        ]
+                    ).lower()
+                    if not any(
+                        token in marker
+                        for token in (
+                            "email",
+                            "username",
+                            "apple account",
+                            "phone number",
+                        )
+                    ):
+                        continue
+                    if not (await control.input_value() or "").strip():
+                        await control.fill(credential.email)
+                        if apple_auth:
+                            await control.press("Tab")
+                            await asyncio.sleep(0.4)
+                            if not (
+                                await control.input_value() or ""
+                            ).strip():
+                                await control.click()
+                                await control.type(
+                                    credential.email, delay=25
+                                )
+                                await control.press("Tab")
+                                await asyncio.sleep(0.4)
+                    email_filled = bool(
+                        (await control.input_value() or "").strip()
+                    )
+                    break
+                except Exception:
+                    pass
+            if email_filled:
+                break
+
+        for control in password_inputs:
+            try:
+                if not (await control.input_value() or ""):
+                    await control.fill(credential.password)
+            except Exception:
+                pass
+
+        acknowledgement_required = False
+        for checkbox in await account_root.query_selector_all(
+            "input[type='checkbox']"
+        ):
+            try:
+                if not await checkbox.is_visible() or await checkbox.is_checked():
+                    continue
+                question = (
+                    await self._external_field_question(checkbox)
+                ).lower()
+                if any(
+                    marker in question
+                    for marker in (
+                        "acknowledge",
+                        "privacy",
+                        "candidate home",
+                        "terms",
+                    )
+                ):
+                    acknowledgement_required = True
+                    if settings.get(
+                        "accept_required_privacy_acknowledgements", False
+                    ):
+                        await checkbox.check()
+                    else:
+                        return {
+                            "status": "blocked",
+                            "reason": (
+                                "Account creation requires a privacy/terms "
+                                "acknowledgement that is not authorized in config."
+                            ),
+                        }
+            except Exception:
+                pass
+
+        labels = (
+            ("Create Account", "Register", "Create account")
+            if create_screen
+            else ("Continue", "Sign In", "Sign in", "Log In", "Log in")
+        )
+        action = None
+        for _ in range(6):
+            action = await self._find_external_action(account_root, labels)
+            if action is not None:
+                break
+            await asyncio.sleep(0.4)
+        if action is None:
+            return {
+                "status": "blocked",
+                "reason": (
+                    "Credentials were filled securely, but no recognized "
+                    "account action was visible."
+                ),
+            }
+
+        try:
+            await action.click()
+        except Exception as exc:
+            return {
+                "status": "blocked",
+                "reason": (
+                    "The account action could not be completed: "
+                    + self._safe_browser_error(exc)
+                ),
+            }
+        try:
+            await action.wait_for_element_state("hidden", timeout=8000)
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+        print(
+            f"  [Account] {'Submitted account form' if create_screen else 'Signed in/continued'} "
+            f"for {provider}; credential values were not logged."
+        )
+        return {
+            "status": "performed",
+            "created": create_screen,
+            "acknowledgement": acknowledgement_required,
+        }
+
+    async def _wait_for_external_interactive(self, page):
+        """Wait through an ATS SPA loading screen before inspecting controls."""
+        try:
+            await page.wait_for_selector(
+                (
+                    "input:not([type='hidden']), button, [role='button'], "
+                    "a[href]"
+                ),
+                state="visible",
+                timeout=12000,
+            )
+        except Exception:
+            pass
+
+    async def _dismiss_external_cookie_banner(self, page):
+        """Reject optional cookies without asking the vision model."""
+        action = await self._find_external_action(
+            page,
+            (
+                "Reject All",
+                "Reject all",
+                "Decline All",
+                "Decline all",
+                "Reject Optional Cookies",
+                "Decline Optional Cookies",
+            ),
+        )
+        if action is None:
+            return False
+        try:
+            await action.click()
+            await asyncio.sleep(0.8)
+            print("  [ExtApply] Rejected optional cookies.")
+            return True
+        except Exception:
+            return False
+
+    async def _external_blocker(self, page):
+        """Return a reason when automation must hand control to a person."""
+        current_url = (page.url or "").lower()
+        if "idmsa.apple.com/idmswebauth/signin" in current_url:
+            return (
+                "Apple Careers requires the candidate to sign in with an "
+                "Apple Account in this browser profile."
+            )
+        selectors = (
+            "iframe[src*='recaptcha']",
+            "iframe[title*='reCAPTCHA']",
+            "iframe[src*='hcaptcha']",
+            "[class*='captcha']",
+            "input[type='password']",
+        )
+        for selector in selectors:
+            try:
+                for candidate in await page.query_selector_all(selector):
+                    if await candidate.is_visible():
+                        if "password" in selector:
+                            return "The ATS requires an account or sign-in."
+                        return "The application contains a CAPTCHA."
+            except Exception:
+                pass
+        try:
+            body_text = ((await page.inner_text("body")) or "").lower()
+            if (
+                "verify you are human" in body_text
+                or "security verification" in body_text
+            ):
+                return "The application requires human verification."
+        except Exception:
+            pass
+        return ""
+
+    async def _required_external_fields_missing(self, page):
+        """List required controls that still have no value."""
+        missing = []
+        root = await self._external_form_root(page)
+        if root is None:
+            return missing
+        controls = await root.query_selector_all(
+            "input[required], input[aria-required='true'], "
+            "select[required], select[aria-required='true'], "
+            "textarea[required], textarea[aria-required='true']"
+        )
+        for control in controls:
+            try:
+                if await control.is_disabled():
+                    continue
+                control_type = (
+                    await control.get_attribute("type") or ""
+                ).strip().lower()
+                if (
+                    control_type not in {"file", "hidden"}
+                    and not await control.is_visible()
+                ):
+                    continue
+                if control_type == "hidden":
+                    continue
+                if control_type == "radio":
+                    group_has_selection = await control.evaluate(
+                        """
+                        el => {
+                          const root = el.form || document;
+                          return Array.from(
+                            root.querySelectorAll('input[type="radio"]')
+                          ).some(item => item.name === el.name && item.checked);
+                        }
+                        """
+                    )
+                    empty = not group_has_selection
+                elif control_type == "checkbox":
+                    empty = not await control.is_checked()
+                else:
+                    empty = not (await control.input_value() or "").strip()
+                if not empty:
+                    continue
+                question = await self._external_field_question(control)
+                label = (
+                    question
+                    or await control.get_attribute("name")
+                    or control_type
+                    or "required field"
+                )
+                if label not in missing:
+                    missing.append(str(label)[:120])
+            except Exception:
+                pass
+        return missing
+
+    async def _find_external_action(self, page, labels):
+        """Find a visible ATS action by strict normalized button text."""
+        normalized_labels = {
+            re.sub(r"\s+", " ", label.strip().lower()) for label in labels
+        }
+        candidates = await page.query_selector_all(
+            "[role='button'], button, input[type='submit'], a"
+        )
+        for candidate in candidates:
+            try:
+                text = (
+                    (await candidate.inner_text())
+                    or (await candidate.get_attribute("value"))
+                    or (await candidate.get_attribute("aria-label"))
+                    or ""
+                )
+                normalized = re.sub(r"\s+", " ", text.strip().lower())
+                normalized = normalized.rstrip(" ›»→")
+                if normalized not in normalized_labels:
+                    continue
+                if await candidate.is_disabled():
+                    continue
+
+                # Some ATSes place the exact action below the visible part of
+                # a scrollable modal. Scroll only exact matches, then ensure
+                # the action is genuinely exposed before returning it.
+                await candidate.scroll_into_view_if_needed(timeout=3000)
+                if not await candidate.is_visible():
+                    continue
+                is_topmost = await candidate.evaluate(
+                    """
+                    el => {
+                      const rect = el.getBoundingClientRect();
+                      const x = Math.max(
+                        0,
+                        Math.min(window.innerWidth - 1, rect.left + rect.width / 2)
+                      );
+                      const y = Math.max(
+                        0,
+                        Math.min(window.innerHeight - 1, rect.top + rect.height / 2)
+                      );
+                      const top = document.elementFromPoint(x, y);
+                      return !top || top === el || el.contains(top);
+                    }
+                    """
+                )
+                if is_topmost:
+                    return candidate
+            except Exception:
+                pass
+        return None
+
+    async def _tag_visual_agent_elements(self, page):
+        """Tag visible controls so the vision model can select one safely."""
+        try:
+            return await page.evaluate(
+                """
+                () => {
+                  document.querySelectorAll('[data-apply-agent-id]').forEach(
+                    el => el.removeAttribute('data-apply-agent-id')
+                  );
+                  const selector = [
+                    'button',
+                    'a',
+                    'input:not([type="hidden"])',
+                    'textarea',
+                    'select',
+                    '[role="button"]',
+                    '[role="checkbox"]',
+                    '[role="radio"]',
+                    '[role="combobox"]'
+                  ].join(',');
+                  const clean = value =>
+                    (value || '').replace(/\\s+/g, ' ').trim().slice(0, 180);
+                  const output = [];
+                  for (const el of document.querySelectorAll(selector)) {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    if (
+                      rect.width < 2 || rect.height < 2 ||
+                      rect.bottom < 0 || rect.top > window.innerHeight ||
+                      rect.right < 0 || rect.left > window.innerWidth ||
+                      style.display === 'none' || style.visibility === 'hidden'
+                    ) continue;
+                    const centerX = Math.max(
+                      0,
+                      Math.min(window.innerWidth - 1, rect.left + rect.width / 2)
+                    );
+                    const centerY = Math.max(
+                      0,
+                      Math.min(window.innerHeight - 1, rect.top + rect.height / 2)
+                    );
+                    const topElement = document.elementFromPoint(centerX, centerY);
+                    if (
+                      topElement &&
+                      topElement !== el &&
+                      !el.contains(topElement) &&
+                      !topElement.contains(el)
+                    ) continue;
+                    const id = `agent-${output.length + 1}`;
+                    el.setAttribute('data-apply-agent-id', id);
+                    let label = clean(
+                      el.getAttribute('aria-label') ||
+                      el.innerText ||
+                      el.value ||
+                      el.getAttribute('placeholder') ||
+                      el.getAttribute('name')
+                    );
+                    if (!label && el.labels && el.labels.length) {
+                      label = clean(
+                        Array.from(el.labels).map(x => x.innerText).join(' ')
+                      );
+                    }
+                    output.push({
+                      id,
+                      tag: el.tagName.toLowerCase(),
+                      type: clean(el.getAttribute('type')),
+                      role: clean(el.getAttribute('role')),
+                      label,
+                      required:
+                        el.required === true ||
+                        el.getAttribute('aria-required') === 'true',
+                      disabled:
+                        el.disabled === true ||
+                        el.getAttribute('aria-disabled') === 'true',
+                      x: Math.round(rect.left),
+                      y: Math.round(rect.top),
+                      width: Math.round(rect.width),
+                      height: Math.round(rect.height)
+                    });
+                    if (output.length >= 100) break;
+                  }
+                  return output;
+                }
+                """
+            )
+        except Exception as exc:
+            print(f"  [Vision Agent] Could not inspect controls: {exc}")
+            return []
+
+    async def _run_visual_agent_step(
+        self,
+        page,
+        analyzer,
+        mode,
+        allow_generic_submit,
+        provider,
+    ):
+        """Let the local vision/text models choose and execute one UI action."""
+        if not analyzer or not getattr(analyzer, "vision_model", None):
+            return {"status": "unavailable"}
+
+        candidates = await self._tag_visual_agent_elements(page)
+        if not candidates:
+            return {"status": "unavailable"}
+        try:
+            screenshot = await page.screenshot()
+            plan = await analyzer.plan_application_screen(
+                screenshot,
+                candidates,
+            )
+        except Exception as exc:
+            return {"status": "blocked", "reason": str(exc)}
+        if not plan:
+            return {
+                "status": "blocked",
+                "reason": "The local vision model did not return a valid action.",
+            }
+
+        action = plan.get("action")
+        if action == "scroll_down":
+            await page.mouse.wheel(0, 650)
+            await asyncio.sleep(0.8)
+            return {"status": "performed"}
+        if action == "scroll_up":
+            await page.mouse.wheel(0, -650)
+            await asyncio.sleep(0.8)
+            return {"status": "performed"}
+        if action == "wait":
+            await asyncio.sleep(1.5)
+            return {"status": "performed"}
+        if action == "success":
+            return {"status": "success"}
+        if action == "blocked":
+            return {
+                "status": "blocked",
+                "reason": plan.get("reason") or "The vision agent reported a blocker.",
+            }
+
+        element_id = str(plan.get("element_id") or "")
+        candidate = next(
+            (item for item in candidates if item.get("id") == element_id),
+            None,
+        )
+        if not candidate:
+            return {
+                "status": "blocked",
+                "reason": "The vision agent selected an element that is not visible.",
+            }
+        selector = f'[data-apply-agent-id="{element_id}"]'
+        element = await page.query_selector(selector)
+        if not element or not await element.is_visible():
+            return {
+                "status": "blocked",
+                "reason": "The selected UI element disappeared before execution.",
+            }
+
+        label = str(candidate.get("label") or "").strip()
+        print(
+            f"  [Vision Agent] Executing {action} on "
+            f"'{label[:100]}' ({element_id})"
+        )
+        normalized_label = re.sub(r"\s+", " ", label.lower())
+        final_submit_labels = {
+            "submit application",
+            "send application",
+            "complete application",
+            "finish application",
+        }
+        if action == "click":
+            if normalized_label in final_submit_labels:
+                if mode != "automatic" or (
+                    provider == "generic" and not allow_generic_submit
+                ):
+                    return {
+                        "status": "ready_for_review",
+                        "reason": (
+                            "The vision agent reached the final submission "
+                            "control and stopped as configured."
+                        ),
+                    }
+            await element.click()
+            await asyncio.sleep(1.5)
+            return {"status": "performed"}
+
+        if action == "fill":
+            element_tag = str(candidate.get("tag") or "").lower()
+            element_type = str(candidate.get("type") or "").lower()
+            if element_tag not in {"input", "textarea"}:
+                return {
+                    "status": "blocked",
+                    "reason": (
+                        "The vision agent tried to fill a non-form element; "
+                        "the action was rejected."
+                    ),
+                }
+            if element_type in {"password", "file"}:
+                return {
+                    "status": "blocked",
+                    "reason": f"The vision agent cannot fill a {element_type} field.",
+                }
+            question = (
+                str(plan.get("question") or "").strip()
+                or label
+                or "Application form field"
+            )
+            answer = await analyzer.answer_form_question(question)
+            if answer in (None, ""):
+                return {
+                    "status": "blocked",
+                    "reason": f"No verified answer was produced for: {question}",
+                }
+            await element.fill(str(answer))
+            await asyncio.sleep(0.4)
+            return {"status": "performed"}
+
+        return {"status": "unavailable"}
+
+    async def _external_submission_confirmed(self, page):
+        """Require a positive ATS confirmation after the final click."""
+        phrases = (
+            "application submitted",
+            "application has been submitted",
+            "thank you for applying",
+            "thanks for applying",
+            "we have received your application",
+            "application received",
+        )
+        for _ in range(10):
+            try:
+                url = (page.url or "").lower()
+                body_text = ((await page.inner_text("body")) or "").lower()
+                if any(phrase in body_text for phrase in phrases):
+                    return True
+                if any(
+                    marker in url
+                    for marker in ("/confirmation", "/thank-you", "/submitted")
+                ):
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+        return False
+
+    async def _save_external_review_screenshot(
+        self, page, job, provider, output_dir
+    ):
+        try:
+            path = review_screenshot_path(
+                output_dir,
+                job.get("id") or job.get("title"),
+                provider,
+            )
+            await page.screenshot(path=str(path), full_page=True)
+            return str(path)
+        except Exception as exc:
+            print(f"  [ExtApply] Could not save review screenshot: {exc}")
+            return ""
+
+    async def _run_external_application(
+        self,
+        page,
+        job,
+        personal_info,
+        apply_answers,
+        skill_years,
+        cv_path,
+        analyzer,
+        settings,
+    ):
+        """Fill a supported external ATS flow and optionally submit it."""
+        settings = settings or {}
+        mode = normalize_submit_mode(settings.get("submit_mode"))
+        supported = {
+            str(provider).strip().lower()
+            for provider in settings.get(
+                "supported_providers", DEFAULT_SUPPORTED_PROVIDERS
+            )
+        }
+        allow_generic = bool(settings.get("allow_generic_forms", True))
+        allow_generic_submit = bool(
+            settings.get("allow_generic_automatic_submit", False)
+        )
+        max_steps = max(1, min(int(settings.get("max_steps", 8)), 15))
+        review_dir = settings.get(
+            "review_screenshot_dir", "output/application_reviews"
+        )
+        external_analyzer = (
+            analyzer if settings.get("allow_model_answers", False) else None
+        )
+        vision_analyzer = (
+            analyzer if settings.get("allow_vision_agent", False) else None
+        )
+        credential_store = None
+        credentials_path = settings.get("account_credentials_path")
+        if credentials_path:
+            try:
+                credential_store = AccountCredentialStore(credentials_path)
+            except FileNotFoundError:
+                print(
+                    "  [Account] Runtime credential file is not present; "
+                    "account screens will require manual action."
+                )
+            except Exception as exc:
+                print(
+                    "  [Account] Could not load runtime credentials: "
+                    f"{type(exc).__name__}"
+                )
+
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=20000)
+        except Exception:
+            pass
+        await asyncio.sleep(1)
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+
+        provider = detect_ats_provider(page.url)
+        if provider == "generic" and not allow_generic:
+            return ExternalApplyOutcome(
+                "manual_required",
+                provider,
+                page.url,
+                "The company application system is not enabled.",
+            )
+        if provider != "generic" and provider not in supported:
+            return ExternalApplyOutcome(
+                "manual_required",
+                provider,
+                page.url,
+                f"The {provider} adapter is disabled in config.",
+            )
+
+        workday_apply_url = ""
+        resumed_workday_application = False
+
+        for _step in range(1, max_steps + 1):
+            await self._wait_for_external_interactive(page)
+            if await self._dismiss_external_cookie_banner(page):
+                continue
+            provider = detect_ats_provider(page.url)
+            current_external_url = page.url or ""
+            lowered_external_url = current_external_url.lower()
+            if (
+                provider == "workday"
+                and "/apply/" in lowered_external_url
+                and "/login" not in lowered_external_url
+            ):
+                workday_apply_url = current_external_url
+            elif (
+                provider == "workday"
+                and workday_apply_url
+                and not resumed_workday_application
+                and "/login" not in lowered_external_url
+            ):
+                print(
+                    "  [Account] Authentication completed; returning to the "
+                    "saved Workday application."
+                )
+                resumed_workday_application = True
+                await page.goto(
+                    workday_apply_url,
+                    wait_until="domcontentloaded",
+                    timeout=20000,
+                )
+                continue
+
+            account_result = await self._handle_account_screen(
+                page,
+                provider,
+                credential_store,
+                settings,
+            )
+            if account_result.get("status") == "performed":
+                continue
+            if account_result.get("status") == "blocked":
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "manual_required",
+                    provider,
+                    page.url,
+                    account_result.get("reason", "Account action is required."),
+                    screenshot_path=screenshot,
+                )
+
+            blocker = await self._external_blocker(page)
+            if blocker:
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "manual_required",
+                    provider,
+                    page.url,
+                    blocker,
+                    screenshot_path=screenshot,
+                )
+
+            if (
+                provider == "apple"
+                and "/details/" in (page.url or "").lower()
+            ):
+                start = await self._find_external_action(
+                    page,
+                    (
+                        "Submit Resume",
+                        "Apply",
+                        "Apply now",
+                    ),
+                )
+                if start is not None:
+                    await start.click()
+                    await asyncio.sleep(1.5)
+                    continue
+
+            report = await self._fill_external_step(
+                page,
+                personal_info,
+                apply_answers,
+                skill_years,
+                cv_path,
+                external_analyzer,
+            )
+            await asyncio.sleep(0.5)
+            missing = await self._required_external_fields_missing(page)
+
+            # Some links land on the company job page before opening the form.
+            # Let the local vision agent identify the site's own start action.
+            if report["controls_seen"] == 0:
+                visual = await self._run_visual_agent_step(
+                    page,
+                    vision_analyzer,
+                    mode,
+                    allow_generic_submit,
+                    provider,
+                )
+                if visual.get("status") == "performed":
+                    continue
+                if visual.get("status") == "ready_for_review":
+                    screenshot = await self._save_external_review_screenshot(
+                        page, job, provider, review_dir
+                    )
+                    return ExternalApplyOutcome(
+                        "ready_for_review",
+                        provider,
+                        page.url,
+                        visual.get("reason", ""),
+                        screenshot_path=screenshot,
+                    )
+                if visual.get("status") == "blocked":
+                    screenshot = await self._save_external_review_screenshot(
+                        page, job, provider, review_dir
+                    )
+                    return ExternalApplyOutcome(
+                        "manual_required",
+                        provider,
+                        page.url,
+                        visual.get("reason", "The visual agent stopped."),
+                        screenshot_path=screenshot,
+                    )
+
+                # Deterministic fallback when no vision model is configured.
+                start = await self._find_external_action(
+                    page,
+                    (
+                        "Apply now",
+                        "Apply for this job",
+                        "Apply",
+                        "Start application",
+                        "Submit resume",
+                    ),
+                )
+                if start:
+                    await start.click()
+                    await asyncio.sleep(1.5)
+                    continue
+
+            next_button = await self._find_external_action(
+                page,
+                (
+                    "Next",
+                    "Continue",
+                    "Save and continue",
+                    "Continue application",
+                ),
+            )
+            submit_button = await self._find_external_action(
+                page,
+                (
+                    "Submit application",
+                    "Submit",
+                    "Send application",
+                    "Complete application",
+                ),
+            )
+
+            if missing:
+                visual = await self._run_visual_agent_step(
+                    page,
+                    vision_analyzer,
+                    mode,
+                    allow_generic_submit,
+                    provider,
+                )
+                if visual.get("status") == "performed":
+                    continue
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "manual_required",
+                    provider,
+                    page.url,
+                    "Required fields could not be answered safely.",
+                    missing_fields=missing,
+                    screenshot_path=screenshot,
+                )
+
+            if next_button:
+                await next_button.click()
+                await asyncio.sleep(1.5)
+                continue
+
+            if submit_button:
+                if mode != "automatic" or (
+                    provider == "generic" and not allow_generic_submit
+                ):
+                    screenshot = await self._save_external_review_screenshot(
+                        page, job, provider, review_dir
+                    )
+                    return ExternalApplyOutcome(
+                        "ready_for_review",
+                        provider,
+                        page.url,
+                        "The form is filled and stopped before final submission.",
+                        screenshot_path=screenshot,
+                    )
+
+                await submit_button.click()
+                if await self._external_submission_confirmed(page):
+                    return ExternalApplyOutcome(
+                        "submitted",
+                        provider,
+                        page.url,
+                        "The ATS displayed a submission confirmation.",
+                    )
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "manual_required",
+                    provider,
+                    page.url,
+                    "The submit control was clicked, but receipt was not confirmed.",
+                    screenshot_path=screenshot,
+                )
+
+            visual = await self._run_visual_agent_step(
+                page,
+                vision_analyzer,
+                mode,
+                allow_generic_submit,
+                provider,
+            )
+            if visual.get("status") == "performed":
+                continue
+            if visual.get("status") == "ready_for_review":
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "ready_for_review",
+                    provider,
+                    page.url,
+                    visual.get("reason", ""),
+                    screenshot_path=screenshot,
+                )
+            if visual.get("status") == "success":
+                if await self._external_submission_confirmed(page):
+                    return ExternalApplyOutcome(
+                        "submitted",
+                        provider,
+                        page.url,
+                        "The ATS displayed a submission confirmation.",
+                    )
+            if visual.get("status") == "blocked":
+                screenshot = await self._save_external_review_screenshot(
+                    page, job, provider, review_dir
+                )
+                return ExternalApplyOutcome(
+                    "manual_required",
+                    provider,
+                    page.url,
+                    visual.get("reason", "The visual agent stopped."),
+                    screenshot_path=screenshot,
+                )
+
+            screenshot = await self._save_external_review_screenshot(
+                page, job, provider, review_dir
+            )
+            return ExternalApplyOutcome(
+                "manual_required",
+                provider,
+                page.url,
+                "No recognized next or final-submit control was found.",
+                screenshot_path=screenshot,
+            )
+
+        screenshot = await self._save_external_review_screenshot(
+            page, job, provider, review_dir
+        )
+        return ExternalApplyOutcome(
+            "manual_required",
+            provider,
+            page.url,
+            f"The application exceeded the configured {max_steps}-step limit.",
+            screenshot_path=screenshot,
+        )
+
+    async def auto_apply_to_jobs(
+        self,
+        jobs,
+        max_per_run=2,
+        easy_apply_only=False,
+        analyzer=None,
+        apply_answers=None,
+        skill_years=None,
+        personal_info=None,
+        cv_path=None,
+        external_apply=None,
+        final_submit_enabled=True,
+    ):
         applied = 0
         attempted = 0
         skipped = 0
         applied_job_ids = []
+        manual_apply_links = []
+        review_ready = []
+        external_results = []
+        external_settings = external_apply or {}
+        external_enabled = bool(external_settings.get("enabled", False))
 
         async with async_playwright() as p:
             context = await self._launch_context(p)
@@ -896,17 +2596,20 @@ class LinkedInScraper:
                         "applied": applied,
                         "skipped": len(jobs),
                         "applied_job_ids": applied_job_ids,
+                        "manual_apply": manual_apply_links,
+                        "review_ready": review_ready,
+                        "external_results": external_results,
                     }
 
             max_allowed = max_per_run if max_per_run and max_per_run > 0 else len(jobs)
-            manual_apply_links = []  # non-Easy-Apply jobs — returned for Telegram notification
 
             for job in jobs:
-                if applied >= max_allowed:
+                if attempted >= max_allowed:
                     break
 
                 attempted += 1
                 title = job.get('title', 'Unknown')
+                job_cv_path = job.get("tailored_cv_path") or cv_path
                 print(f"  [AutoApply] Checking: {title} at {job.get('company')}")
 
                 # Jobs from Indeed/external sources — open the link for manual apply
@@ -942,63 +2645,151 @@ class LinkedInScraper:
                         skipped += 1
                         continue
 
-                    await apply_btn.click()
+                    if not is_easy and not external_enabled:
+                        queued_job = dict(job)
+                        queued_job["external_apply"] = {
+                            "status": "manual_required",
+                            "provider": "unknown",
+                            "apply_url": job.get("link", ""),
+                            "reason": "External applications are disabled in config.",
+                            "missing_fields": [],
+                            "screenshot_path": "",
+                        }
+                        manual_apply_links.append(queued_job)
+                        skipped += 1
+                        continue
+
+                    pages_before_click = {
+                        candidate: candidate.url for candidate in context.pages
+                    }
+                    opened_external_page = None
+                    if not is_easy:
+                        try:
+                            async with context.expect_page(
+                                timeout=12000
+                            ) as page_info:
+                                await apply_btn.click()
+                            opened_external_page = await page_info.value
+                        except Exception:
+                            # The site may navigate the same tab or reuse a
+                            # previously opened named tab instead of creating one.
+                            pass
+                    else:
+                        await apply_btn.click()
                     await asyncio.sleep(2)
 
                     did_submit = False
 
                     if not is_easy:
-                        # External apply: button opens a new tab with the company's career page
                         print(f"  [AutoApply] External apply for: {title}")
+                        ext_page = opened_external_page
                         try:
-                            ext_page = None
-                            # Wait briefly for a new tab to open
-                            for _ in range(5):
-                                if len(context.pages) > 1:
-                                    ext_page = context.pages[-1]
+                            for _ in range(10):
+                                changed_pages = [
+                                    candidate
+                                    for candidate in context.pages
+                                    if candidate != page
+                                    and (
+                                        candidate not in pages_before_click
+                                        or candidate.url
+                                        != pages_before_click.get(candidate)
+                                    )
+                                ]
+                                if changed_pages:
+                                    ext_page = changed_pages[-1]
+                                    break
+                                if "linkedin.com" not in (page.url or "").lower():
+                                    ext_page = page
                                     break
                                 await asyncio.sleep(0.5)
-
                             if ext_page is None:
-                                ext_page = page  # navigated in the same tab
+                                ext_page = page
 
-                            await ext_page.wait_for_load_state("domcontentloaded", timeout=15000)
-                            await asyncio.sleep(1.5)
+                            if "linkedin.com" in (ext_page.url or "").lower():
+                                raise RuntimeError(
+                                    "LinkedIn recorded the Apply click but the "
+                                    "external application page did not open "
+                                    "inside the automated browser."
+                                )
 
-                            # Fill the external form
-                            await self._try_fill_external_form(
-                                ext_page, personal_info, apply_answers, skill_years, cv_path, analyzer
+                            outcome = await self._run_external_application(
+                                ext_page,
+                                job,
+                                personal_info,
+                                apply_answers,
+                                skill_years,
+                                job_cv_path,
+                                analyzer,
+                                external_settings,
                             )
-                            await asyncio.sleep(1)
+                            outcome_data = outcome.as_dict()
+                            external_results.append(
+                                {
+                                    "job_id": job.get("id"),
+                                    "title": title,
+                                    "company": job.get("company"),
+                                    **outcome_data,
+                                }
+                            )
+                            result_job = dict(job)
+                            result_job["external_apply"] = outcome_data
 
-                            # Try to submit — cover common ATS submit button labels
-                            ext_submit = await self._find_step_button(ext_page, [
-                                "Submit application", "Submit Application",
-                                "Submit", "Apply Now", "Apply",
-                                "Send application", "Send Application",
-                            ])
-                            if ext_submit:
-                                await ext_submit.click()
-                                await asyncio.sleep(2)
+                            if outcome.status == "submitted":
                                 applied += 1
                                 applied_job_ids.append(job.get("id"))
                                 did_submit = True
-                                print(f"  [AutoApply] External submitted: {title}")
+                                print(
+                                    f"  [AutoApply] External submitted via "
+                                    f"{outcome.provider}: {title}"
+                                )
+                            elif outcome.status == "ready_for_review":
+                                review_ready.append(result_job)
+                                print(
+                                    f"  [AutoApply] External form ready for review "
+                                    f"via {outcome.provider}: {title}"
+                                )
                             else:
-                                print(f"  [AutoApply] No submit button found on external form — queuing manual: {title}")
-                                manual_apply_links.append(job)
-
-                            # Close the external tab if one was opened
-                            if ext_page != page:
+                                manual_apply_links.append(result_job)
+                                print(
+                                    f"  [AutoApply] Manual action required via "
+                                    f"{outcome.provider}: {outcome.reason}"
+                                )
+                        except Exception as e:
+                            safe_error = self._safe_browser_error(e)
+                            print(
+                                f"  [AutoApply] External apply error: {safe_error}"
+                            )
+                            failed_job = dict(job)
+                            failed_job["external_apply"] = {
+                                "status": "manual_required",
+                                "provider": (
+                                    detect_ats_provider(ext_page.url)
+                                    if ext_page
+                                    else "unknown"
+                                ),
+                                "apply_url": (
+                                    ext_page.url
+                                    if ext_page
+                                    else job.get("link", "")
+                                ),
+                                "reason": safe_error,
+                                "missing_fields": [],
+                                "screenshot_path": "",
+                            }
+                            manual_apply_links.append(failed_job)
+                        finally:
+                            if ext_page is not None and ext_page != page:
                                 try:
                                     await ext_page.close()
                                 except Exception:
                                     pass
-                        except Exception as e:
-                            print(f"  [AutoApply] External apply error: {e}")
-                            manual_apply_links.append(job)
 
-                    else:
+                        if not did_submit:
+                            skipped += 1
+                        await self._dismiss_apply_modal(page)
+                        continue
+
+                    if is_easy:
                         # Easy Apply — LinkedIn's built-in multi-step form
                         async def _click_step_btn(labels):
                             """Re-query and click a step button by label — avoids stale handles."""
@@ -1017,12 +2808,44 @@ class LinkedInScraper:
                             return False
 
                         for step in range(1, 12):
+                            # LinkedIn file inputs are often hidden. Playwright can
+                            # still set them, ensuring this job's tailored PDF is
+                            # used instead of whichever resume was selected before.
+                            await self._try_upload_resume(page, job_cv_path, "AutoApply")
                             await self._try_fill_easy_apply_form(page, analyzer, apply_answers, skill_years, personal_info)
                             await asyncio.sleep(1)
 
                             # Check buttons in priority order — re-query fresh each step
                             submit_btn = await self._find_step_button(page, ["Submit application", "Submit"])
                             if submit_btn:
+                                if not final_submit_enabled:
+                                    screenshot = await self._save_external_review_screenshot(
+                                        page,
+                                        job,
+                                        "linkedin-easy-apply",
+                                        external_settings.get(
+                                            "review_screenshot_dir",
+                                            "output/application_reviews",
+                                        ),
+                                    )
+                                    review_job = dict(job)
+                                    review_job["external_apply"] = {
+                                        "status": "ready_for_review",
+                                        "provider": "linkedin-easy-apply",
+                                        "apply_url": page.url,
+                                        "reason": (
+                                            "The Easy Apply form is complete and "
+                                            "the E2E test stopped before submission."
+                                        ),
+                                        "missing_fields": [],
+                                        "screenshot_path": screenshot,
+                                    }
+                                    review_ready.append(review_job)
+                                    print(
+                                        "  [AutoApply] Easy Apply ready for review; "
+                                        "final submission disabled for this run."
+                                    )
+                                    break
                                 try:
                                     await submit_btn.click()
                                 except Exception:
@@ -1085,6 +2908,8 @@ class LinkedInScraper:
             "skipped": skipped,
             "applied_job_ids": applied_job_ids,
             "manual_apply": manual_apply_links,
+            "review_ready": review_ready,
+            "external_results": external_results,
         }
 
     async def get_company_contacts(self, company_name):
@@ -1102,4 +2927,3 @@ class LinkedInScraper:
                 "profile_link": search_url
             }
         ]
-

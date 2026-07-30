@@ -1,5 +1,6 @@
 # Secrets
 secrets.json
+job_accounts.json
 bot.log
 *.log
 jobs.db
@@ -7,6 +8,8 @@ jobs.db.backup
 browser_data/
 browser_data_indeed/
 *.pdf
+output/
+tmp/pdfs/
 __pycache__/
 *.pyc
 .venv/

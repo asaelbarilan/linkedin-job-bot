@@ -1,0 +1,22 @@
+{
+  "default": {
+    "email": "your-application-email@example.com",
+    "password": "your-application-account-password"
+  },
+  "providers": {
+    "apple": {
+      "email": "your-apple-account@example.com",
+      "password": "your-apple-account-password"
+    },
+    "workday": {
+      "email": "your-application-email@example.com",
+      "password": "your-workday-password"
+    }
+  },
+  "hosts": {
+    "example.wd1.myworkdayjobs.com": {
+      "email": "tenant-specific-email@example.com",
+      "password": "tenant-specific-password"
+    }
+  }
+}

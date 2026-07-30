@@ -6,4 +6,5 @@ schedule
 pyyaml
 PyPDF2
 ollama
-
+reportlab
+openai
