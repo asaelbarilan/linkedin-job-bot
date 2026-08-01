@@ -161,7 +161,19 @@ async def run_bot():
     # CV only for compact chronology/education wording.
     cv_tailoring_cfg = config.get("cv_tailoring", {})
     cv_generator = None
-    if cv_tailoring_cfg.get("enabled", False):
+    # `tailor: false` keeps the CV feature on but skips the paid per-job OpenAI
+    # tailoring — the base CV is attached instead (no API cost). See config.yaml.
+    tailor_cv = cv_tailoring_cfg.get("tailor", True)
+    base_cv_for_attach = None
+    if cv_tailoring_cfg.get("enabled", False) and not tailor_cv:
+        base_cv_for_attach = (
+            cv_tailoring_cfg.get("base_cv_path") or config.get("cv_path")
+        )
+        log.info(
+            "[CV] tailor=false — attaching base CV (%s), no OpenAI calls.",
+            base_cv_for_attach,
+        )
+    if cv_tailoring_cfg.get("enabled", False) and tailor_cv:
         try:
             cv_personal_info = dict(config.get("personal_info") or {})
             if not cv_personal_info.get("email"):
@@ -378,6 +390,10 @@ async def run_bot():
                     # must never block notification or upload unverified claims.
                     log.error("  > Tailored CV failed; using base CV: %s", exc)
                     job["cv_fit_eligible"] = False
+
+            # Cost-saving mode (tailor=false): attach the base CV, no OpenAI.
+            if base_cv_for_attach and not job.get("tailored_cv_path"):
+                job["tailored_cv_path"] = str(base_cv_for_attach)
 
             log.info(f"  > Notifying Telegram + queuing for apply: {title}")
             contacts = await scraper.get_company_contacts(job["company"])

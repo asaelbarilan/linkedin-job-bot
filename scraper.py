@@ -11,6 +11,7 @@ from external_apply import (
     detect_ats_provider,
     normalize_submit_mode,
     review_screenshot_path,
+    safe_filename,
 )
 
 # Persistent browser profile directory — saves cookies between runs so login is only needed once.
@@ -1869,6 +1870,19 @@ class LinkedInScraper:
                     empty = not group_has_selection
                 elif control_type == "checkbox":
                     empty = not await control.is_checked()
+                elif control_type == "file":
+                    # input_value() is unreliable for custom upload widgets
+                    # (e.g. SparkHire): check the actual attached file list, and
+                    # fall back to any file input on the form having a file.
+                    empty = await control.evaluate(
+                        "el => !(el.files && el.files.length)"
+                    )
+                    if empty:
+                        empty = not await root.evaluate(
+                            "el => Array.from("
+                            "el.querySelectorAll('input[type=file]'))"
+                            ".some(i => i.files && i.files.length)"
+                        )
                 else:
                     empty = not (await control.input_value() or "").strip()
                 if not empty:
@@ -1887,13 +1901,31 @@ class LinkedInScraper:
         return missing
 
     async def _find_external_action(self, page, labels):
-        """Find a visible ATS action by strict normalized button text."""
+        """Find a visible ATS action by strict normalized button text.
+
+        Searches the main frame AND every child frame — embedded ATS widgets
+        (e.g. SparkHire) render their form and Submit button inside an iframe.
+        """
         normalized_labels = {
             re.sub(r"\s+", " ", label.strip().lower()) for label in labels
         }
-        candidates = await page.query_selector_all(
-            "[role='button'], button, input[type='submit'], a"
-        )
+        contexts = [page]
+        try:
+            contexts.extend(
+                frame for frame in page.frames if frame != page.main_frame
+            )
+        except Exception:
+            pass
+        candidates = []
+        for context in contexts:
+            try:
+                candidates.extend(
+                    await context.query_selector_all(
+                        "[role='button'], button, input[type='submit'], a"
+                    )
+                )
+            except Exception:
+                pass
         for candidate in candidates:
             try:
                 text = (
@@ -2026,6 +2058,33 @@ class LinkedInScraper:
             print(f"  [Vision Agent] Could not inspect controls: {exc}")
             return []
 
+    def _save_vision_step(self, screenshot: bytes, plan) -> str:
+        """Write one screenshot per vision-agent decision, named by the action."""
+        try:
+            from pathlib import Path
+            directory = Path(getattr(self, "_vision_step_dir", "output/vision_steps"))
+            directory.mkdir(parents=True, exist_ok=True)
+            self._vision_step_i = getattr(self, "_vision_step_i", 0) + 1
+            job_id = getattr(self, "_vision_job_id", "job")
+            if plan:
+                tag = str(plan.get("action") or "action")
+                detail = str(plan.get("element_id") or plan.get("question") or "")
+            else:
+                tag, detail = "no-action", ""
+            stem = f"{safe_filename(job_id)}_{self._vision_step_i:02d}_{safe_filename(tag)}"
+            if detail:
+                stem += f"_{safe_filename(detail)}"
+            path = directory / f"{stem[:120]}.png"
+            path.write_bytes(screenshot)
+            print(f"  [Vision Agent] Saved decision screenshot: {path}")
+            return str(path)
+        except Exception as exc:
+            print(
+                "  [Vision Agent] Could not save decision screenshot: "
+                f"{type(exc).__name__}"
+            )
+            return ""
+
     async def _run_visual_agent_step(
         self,
         page,
@@ -2048,7 +2107,10 @@ class LinkedInScraper:
                 candidates,
             )
         except Exception as exc:
+            self._save_vision_step(screenshot, None)
             return {"status": "blocked", "reason": str(exc)}
+        # Save the exact frame the vision model saw for this decision.
+        self._save_vision_step(screenshot, plan)
         if not plan:
             return {
                 "status": "blocked",
@@ -2167,9 +2229,25 @@ class LinkedInScraper:
         for _ in range(10):
             try:
                 url = (page.url or "").lower()
-                body_text = ((await page.inner_text("body")) or "").lower()
-                if any(phrase in body_text for phrase in phrases):
-                    return True
+                # Check the main frame AND every child frame — embedded ATS
+                # widgets (e.g. SparkHire) show the confirmation inside an iframe.
+                contexts = [page]
+                try:
+                    contexts.extend(
+                        frame for frame in page.frames
+                        if frame != page.main_frame
+                    )
+                except Exception:
+                    pass
+                for context in contexts:
+                    try:
+                        body_text = (
+                            (await context.inner_text("body")) or ""
+                        ).lower()
+                    except Exception:
+                        continue
+                    if any(phrase in body_text for phrase in phrases):
+                        return True
                 if any(
                     marker in url
                     for marker in ("/confirmation", "/thank-you", "/submitted")
@@ -2209,6 +2287,12 @@ class LinkedInScraper:
         """Fill a supported external ATS flow and optionally submit it."""
         settings = settings or {}
         mode = normalize_submit_mode(settings.get("submit_mode"))
+        # Per-decision vision screenshots (one PNG each time the vision agent runs)
+        self._vision_step_i = 0
+        self._vision_step_dir = settings.get(
+            "vision_step_dir", "output/vision_steps"
+        )
+        self._vision_job_id = str((job or {}).get("id") or "job")
         supported = {
             str(provider).strip().lower()
             for provider in settings.get(

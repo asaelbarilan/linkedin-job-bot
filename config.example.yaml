@@ -67,6 +67,7 @@ check_time: "10:00"            # daily run time (HH:MM)
 # The generated PDF is attached to Telegram and used for that job's application.
 cv_tailoring:
   enabled: false
+  tailor: true             # false = attach the base CV as-is (no OpenAI cost); true = LLM-tailor per job
   career_document_path: "your_master_career_document.pdf"
   base_cv_path: "your_cv.pdf"   # secondary source for education/compact chronology
   output_dir: "output/cvs"

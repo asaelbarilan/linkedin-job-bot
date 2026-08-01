@@ -137,6 +137,30 @@ async def evaluate(
     if not personal_info.get("email"):
         personal_info["email"] = secrets.get("LINKEDIN_EMAIL", "")
 
+    # Cost-saving mode: tailor=false skips all OpenAI calls and uses the base CV.
+    if not tailoring.get("tailor", True):
+        base_cv = resolve_path(
+            config_path, tailoring.get("base_cv_path") or config.get("cv_path")
+        )
+        print(f"[Evaluate] tailor=false — no OpenAI call. Base CV: {base_cv}")
+        print("")
+        print("=" * 72)
+        print(f"{job['title']} @ {job['company']}")
+        print("FIT: (not scored — tailoring disabled)")
+        print("=" * 72)
+        print(f"BASE CV: {base_cv}")
+        if send_telegram:
+            notifier = TelegramNotifier(
+                secrets["TELEGRAM_BOT_TOKEN"], secrets["TELEGRAM_CHAT_ID"]
+            )
+            await notifier.send_job_notification(job)
+            if base_cv and base_cv.is_file():
+                await notifier.send_document(
+                    base_cv,
+                    caption=f"Base CV: {job['title']} @ {job['company']}",
+                )
+        return
+
     generator = TailoredCVGenerator(
         career_document_path=resolve_path(
             config_path, tailoring.get("career_document_path")
